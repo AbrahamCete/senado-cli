@@ -19,19 +19,21 @@ import (
 )
 
 const (
-	defaultProtocolVersion      = "2025-06-18"
-	maxFrameBytes               = 10 << 20 // 10 MiB per JSON-RPC input line
-	defaultMaxResponseFrame     = 2 << 20  // 2 MiB per serialized JSON-RPC output frame
-	defaultMaxQueuedBytes       = 8 << 20  // 8 MiB cumulative queued output byte budget
-	maxConcurrentToolCalls      = 4
-	maxInflightToolCalls        = 16
-	defaultToolTimeout          = 25 * time.Second
-	eofDrainTimeout             = 5 * time.Second
-	defaultWriteStallTimeout    = 5 * time.Second
-	defaultWriteShutdownTimeout = 150 * time.Millisecond
-	writerQueueCapacity         = maxInflightToolCalls + 16
-	maxJSONValidationDepth      = 64
-	maxErrorMessageRunes        = 512
+	defaultProtocolVersion       = "2025-06-18"
+	maxFrameBytes                = 2 << 20 // 2 MiB per JSON-RPC input frame (S5)
+	defaultMaxResponseFrame      = 2 << 20 // 2 MiB per serialized JSON-RPC output frame
+	defaultMaxQueuedBytes        = 8 << 20 // 8 MiB cumulative queued output byte budget
+	defaultMaxRequestIDWireBytes = 4096    // Bounded escaped wire ID cap reserving room for error envelope
+	reservedErrorEnvelopeBytes   = 256
+	maxConcurrentToolCalls       = 4
+	maxInflightToolCalls         = 16
+	defaultToolTimeout           = 90 * time.Second // Accommodates one 60s robots.txt crawl-delay cooldown/retry; cancellable via notifications/cancelled
+	eofDrainTimeout              = 5 * time.Second
+	defaultWriteStallTimeout     = 5 * time.Second
+	defaultWriteShutdownTimeout  = 150 * time.Millisecond
+	writerQueueCapacity          = maxInflightToolCalls + 16
+	maxJSONValidationDepth       = 64
+	maxErrorMessageRunes         = 512
 )
 
 var errWriteStalled = errors.New("stdout writer stalled: backpressure timeout")
@@ -239,16 +241,25 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 	budget := newByteQueueBudget(opts.maxQueuedBytes)
 	outCh := make(chan queuedFrame, writerQueueCapacity)
+	writerStop := make(chan struct{})
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for frame := range outCh {
-			_, err := stdout.Write(frame.payload)
-			budget.release(len(frame.payload))
-			releaseID(frame.idKey, frame.token)
-			if err != nil {
-				setWriteErr(err)
-				sessionCancel()
+		for {
+			select {
+			case frame, ok := <-outCh:
+				if !ok {
+					return
+				}
+				_, err := stdout.Write(frame.payload)
+				budget.release(len(frame.payload))
+				releaseID(frame.idKey, frame.token)
+				if err != nil {
+					setWriteErr(err)
+					sessionCancel()
+					return
+				}
+			case <-writerStop:
 				return
 			}
 		}
@@ -258,7 +269,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 	events := make(chan readEvent, 1)
 	go readFrames(sessionCtx, stdin, events, stdinEOF)
 
-	encodeFrame := func(resp rpcResponse) ([]byte, error) {
+	marshalEscaped := func(resp rpcResponse) ([]byte, error) {
 		if resp.Error != nil {
 			resp.Error.Message = capErrorMessage(resp.Error.Message)
 		}
@@ -268,31 +279,59 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		if err := enc.Encode(resp); err != nil {
 			return nil, err
 		}
-		payload := escapeJSONDisplayControls(buf.Bytes())
-		if len(payload) > opts.maxResponseFrame {
+		return escapeJSONDisplayControls(buf.Bytes()), nil
+	}
+
+	encodeFrame := func(resp rpcResponse, isToolCall bool) ([]byte, error) {
+		payload, err := marshalEscaped(resp)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) <= opts.maxResponseFrame {
+			return payload, nil
+		}
+		if isToolCall {
 			fallback := toolJSONResponse(resp.ID, map[string]any{
 				"error": map[string]any{
 					"code":    "response_too_large",
 					"message": fmt.Sprintf("tool response exceeded %d-byte frame limit", opts.maxResponseFrame),
 				},
 			}, true)
-			buf.Reset()
-			enc2 := json.NewEncoder(&buf)
-			enc2.SetEscapeHTML(false)
-			if err := enc2.Encode(fallback); err != nil {
-				return nil, err
+			if p2, err := marshalEscaped(fallback); err == nil && len(p2) <= opts.maxResponseFrame {
+				return p2, nil
 			}
-			payload = escapeJSONDisplayControls(buf.Bytes())
 		}
-		return payload, nil
+		// Non-tool oversized response (e.g. ping) or oversized tool fallback: try bounded JSON-RPC error with ID.
+		errWithID := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      resp.ID,
+			Error:   &rpcError{Code: -32603, Message: fmt.Sprintf("response exceeded %d-byte frame limit", opts.maxResponseFrame)},
+		}
+		if p3, err := marshalEscaped(errWithID); err == nil && len(p3) <= opts.maxResponseFrame {
+			return p3, nil
+		}
+		// ID itself could not be echoed within the cap: emit unambiguous bounded null-ID JSON-RPC error (H06).
+		errNullID := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: -32603, Message: fmt.Sprintf("response exceeded %d-byte frame limit", opts.maxResponseFrame)},
+		}
+		p4, err := marshalEscaped(errNullID)
+		if err != nil {
+			return nil, err
+		}
+		if len(p4) > opts.maxResponseFrame {
+			return nil, errors.New("bounded error frame exceeds maximum response frame size")
+		}
+		return p4, nil
 	}
 
-	sendTracked := func(resp rpcResponse, idKey string, tok uint64) error {
+	sendTracked := func(resp rpcResponse, isToolCall bool, idKey string, tok uint64) error {
 		if err := getWriteErr(); err != nil {
 			releaseID(idKey, tok)
 			return err
 		}
-		payload, err := encodeFrame(resp)
+		payload, err := encodeFrame(resp, isToolCall)
 		if err != nil {
 			releaseID(idKey, tok)
 			return err
@@ -328,7 +367,10 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		case <-sessionCtx.Done():
 			budget.release(len(payload))
 			releaseID(idKey, tok)
-			return getWriteErr()
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			return sessionCtx.Err()
 		case <-stallTimer.C:
 			budget.release(len(payload))
 			releaseID(idKey, tok)
@@ -340,7 +382,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 	sendSync := func(resp rpcResponse, idKey string) error {
 		if idKey == "" {
-			return sendTracked(resp, "", 0)
+			return sendTracked(resp, false, "", 0)
 		}
 		tok := tokenSeq.Add(1)
 		inflightMu.Lock()
@@ -348,46 +390,55 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			inflightMu.Unlock()
 			return sendTracked(rpcResponse{
 				JSONRPC: "2.0",
-				ID:      resp.ID,
+				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"},
-			}, "", 0)
+			}, false, "", 0)
 		}
 		inflight[idKey] = inflightEntry{token: tok}
 		inflightMu.Unlock()
-		return sendTracked(resp, idKey, tok)
+		return sendTracked(resp, false, idKey, tok)
 	}
 
 	sem := make(chan struct{}, maxConcurrentToolCalls)
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(deadline time.Time, immediateCancel bool) {
+	waitWorkers := func(deadline time.Time, immediateCancel bool) (allExited bool, drainTimedOut bool) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
+		waitGrace := func() bool {
+			grace := time.NewTimer(opts.writeShutdownTimeout)
+			defer grace.Stop()
+			select {
+			case <-done:
+				return true
+			case <-grace.C:
+				return false
+			}
+		}
 		if immediateCancel {
 			sessionCancel()
-			<-done
-			return
+			return waitGrace(), false
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			sessionCancel()
-			<-done
-			return
+			return waitGrace(), true
 		}
 		timer := time.NewTimer(rem)
 		defer timer.Stop()
 		select {
 		case <-done:
+			return true, false
 		case <-ctx.Done():
 			sessionCancel()
-			<-done
+			return waitGrace(), false
 		case <-timer.C:
 			sessionCancel()
-			<-done
+			return waitGrace(), true
 		}
 	}
 
@@ -395,16 +446,27 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		if getWriteErr() != nil {
 			drain = 0
 		}
-		var deadline time.Time
+		var (
+			deadline      time.Time
+			allExited     bool
+			drainTimedOut bool
+		)
 		if drain > 0 {
 			deadline = time.Now().Add(drain)
-			waitWorkers(deadline, false)
+			allExited, drainTimedOut = waitWorkers(deadline, false)
 		} else {
 			deadline = time.Now().Add(opts.writeShutdownTimeout)
-			waitWorkers(deadline, true)
+			allExited, drainTimedOut = waitWorkers(deadline, true)
 		}
 
-		close(outCh)
+		var eofAbandonErr error
+		if drain > 0 && drainTimedOut && ctx.Err() == nil && getWriteErr() == nil {
+			eofAbandonErr = errors.New("EOF drain timed out: accepted tool call(s) were not delivered")
+		}
+
+		if allExited {
+			close(outCh)
+		}
 
 		waitBudget := opts.writeShutdownTimeout
 		if drain > 0 && sessionCtx.Err() == nil && getWriteErr() == nil {
@@ -415,12 +477,31 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			waitBudget = rem
 		}
 
+		finishWriter := func() error {
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			if eofAbandonErr != nil {
+				return eofAbandonErr
+			}
+			return nil
+		}
+
+		if !allExited {
+			close(writerStop)
+			select {
+			case <-writerDone:
+			case <-time.After(opts.writeShutdownTimeout):
+			}
+			return finishWriter()
+		}
+
 		if waitBudget == 0 {
 			select {
 			case <-writerDone:
-				return getWriteErr()
+				return finishWriter()
 			default:
-				if err := getWriteErr(); err != nil {
+				if err := finishWriter(); err != nil {
 					return err
 				}
 				if drain > 0 {
@@ -434,7 +515,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		defer timer.Stop()
 		select {
 		case <-writerDone:
-			return getWriteErr()
+			return finishWriter()
 		case <-ctx.Done():
 			if drain > 0 {
 				grace := time.NewTimer(opts.writeShutdownTimeout)
@@ -444,9 +525,9 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 				case <-grace.C:
 				}
 			}
-			return getWriteErr()
+			return finishWriter()
 		case <-timer.C:
-			if err := getWriteErr(); err != nil {
+			if err := finishWriter(); err != nil {
 				return err
 			}
 			if drain > 0 {
@@ -454,6 +535,15 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			}
 			return nil
 		}
+	}
+
+	maxIDWire := defaultMaxRequestIDWireBytes
+	if opts.maxResponseFrame > reservedErrorEnvelopeBytes {
+		if avail := opts.maxResponseFrame - reservedErrorEnvelopeBytes; avail < maxIDWire {
+			maxIDWire = avail
+		}
+	} else if half := opts.maxResponseFrame / 2; half < maxIDWire {
+		maxIDWire = half
 	}
 
 	for {
@@ -479,7 +569,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: frame exceeds %d-byte limit", maxFrameBytes)},
-			}, "", 0); err != nil {
+			}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -493,7 +583,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			continue
 		}
 		if !utf8.Valid(trimmed) {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -502,7 +592,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			continue
 		}
 		if !json.Valid(trimmed) {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -511,7 +601,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			continue
 		}
 		if hasUnpairedSurrogateInJSON(trimmed) {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: unpaired UTF-16 surrogate escape"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: unpaired UTF-16 surrogate escape"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -520,7 +610,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			continue
 		}
 		if trimmed[0] != '{' {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -531,7 +621,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 		// Single-pass recursive check across the entire envelope for duplicate keys and depth <= 64.
 		if err := validateNoDuplicateKeysRecursive(trimmed, 0); err != nil {
-			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}, "", 0); serr != nil {
+			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}, false, "", 0); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -542,7 +632,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
-			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}, "", 0); serr != nil {
+			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}, false, "", 0); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -553,7 +643,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 		// Reject hybrid request/response envelopes containing result or error fields.
 		if _, hasResult := raw["result"]; hasResult {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: hybrid JSON-RPC request/response envelope is not allowed"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: hybrid JSON-RPC request/response envelope is not allowed"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -562,7 +652,42 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			continue
 		}
 		if _, hasErr := raw["error"]; hasErr {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: hybrid JSON-RPC request/response envelope is not allowed"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: hybrid JSON-RPC request/response envelope is not allowed"}}, false, "", 0); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+
+		// Reject unexpected or misplaced top-level fields (e.g. arguments alongside params) pre-I/O (L06).
+		var badTopField string
+		var badTopMetaErr error
+		for k, v := range raw {
+			switch k {
+			case "jsonrpc", "id", "method", "params":
+			case "_meta":
+				if err := validateMetaObject(v); err != nil {
+					badTopMetaErr = err
+				}
+			default:
+				if badTopField == "" {
+					badTopField = k
+				}
+			}
+		}
+		if badTopField != "" {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: unexpected top-level field %q", sanitizeDisplayText(badTopField, 64))}}, false, "", 0); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		if badTopMetaErr != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + badTopMetaErr.Error()}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -573,7 +698,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || decodeStrictStringToken(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -583,7 +708,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		}
 		var method string
 		if rawMethod, ok := raw["method"]; !ok || decodeStrictStringToken(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -613,7 +738,18 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 
 		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}, false, "", 0); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+
+		// Bound escaped wire ID length before dispatch so escaping expansion cannot bypass frame/queue caps (H06).
+		if len(escapeJSONDisplayControls(trimJSONWhitespace(idRaw))) > maxIDWire {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: id exceeds %d-byte wire limit", maxIDWire)}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -626,7 +762,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 		_, dupInflight := inflight[idKey]
 		inflightMu.Unlock()
 		if dupInflight {
-			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, "", 0); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, false, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -734,7 +870,7 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 			if _, dup := inflight[idKey]; dup {
 				inflightMu.Unlock()
 				cancel()
-				if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, "", 0); err != nil {
+				if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, false, "", 0); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -776,6 +912,13 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 					inflightMu.Unlock()
 				}()
 
+				propagateSendErr := func(err error) {
+					if err != nil && !clientCanceled.Load() && sessionCtx.Err() == nil && !errors.Is(err, context.Canceled) {
+						setWriteErr(err)
+						sessionCancel()
+					}
+				}
+
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
@@ -786,8 +929,10 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true), idKey, tok); err == nil {
+						}, true), true, idKey, tok); err == nil {
 							transferred = true
+						} else {
+							propagateSendErr(err)
 						}
 					}
 					return
@@ -798,21 +943,36 @@ func serveStdio(ctx context.Context, client *senado.Client, version string, stdi
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+					// Preserve structured CrawlDelayError retry_after if handleToolCall already produced one.
+					if resp.Result != nil {
+						if tr, ok := resp.Result.(toolCallResult); ok && tr.IsError && len(tr.Content) > 0 && strings.Contains(tr.Content[0].Text, `"retry_after"`) {
+							if err := sendTracked(resp, true, idKey, tok); err == nil {
+								transferred = true
+							} else {
+								propagateSendErr(err)
+							}
+							return
+						}
+					}
 					if err := sendTracked(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true), idKey, tok); err == nil {
+					}, true), true, idKey, tok); err == nil {
 						transferred = true
+					} else {
+						propagateSendErr(err)
 					}
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				if err := sendTracked(resp, idKey, tok); err == nil {
+				if err := sendTracked(resp, true, idKey, tok); err == nil {
 					transferred = true
+				} else {
+					propagateSendErr(err)
 				}
 			}()
 
@@ -1169,9 +1329,6 @@ func validateNoDuplicateKeysRecursive(raw []byte, startDepth int) error {
 }
 
 func validateJSONValueStream(dec *json.Decoder, depth int) error {
-	if depth > maxJSONValidationDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -1182,6 +1339,9 @@ func validateJSONValueStream(dec *json.Decoder, depth int) error {
 	}
 	switch delim {
 	case '{':
+		if depth+1 > maxJSONValidationDepth {
+			return errors.New("JSON nesting depth exceeded")
+		}
 		seen := make(map[string]struct{})
 		for dec.More() {
 			keyTok, err := dec.Token()
@@ -1209,6 +1369,9 @@ func validateJSONValueStream(dec *json.Decoder, depth int) error {
 		}
 		return nil
 	case '[':
+		if depth+1 > maxJSONValidationDepth {
+			return errors.New("JSON nesting depth exceeded")
+		}
 		for dec.More() {
 			if err := validateJSONValueStream(dec, depth+1); err != nil {
 				return err
@@ -1569,20 +1732,34 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 			},
 		}, true)
 	}
+	var cdErr *senado.CrawlDelayError
+	if errors.As(err, &cdErr) {
+		errObj := map[string]any{
+			"code":    "timeout",
+			"message": capErrorMessage(cdErr.Error()),
+		}
+		if cdErr.WaitSeconds > 0 {
+			errObj["retry_after"] = strconv.Itoa(cdErr.WaitSeconds)
+		}
+		return toolJSONResponse(id, map[string]any{"error": errObj}, true)
+	}
 	var upErr *senado.UpstreamError
 	if errors.As(err, &upErr) {
 		code := "upstream_error"
 		if upErr.Blocked {
 			code = "rate_limited"
 		}
-		return toolJSONResponse(id, map[string]any{
-			"error": map[string]any{
-				"code":        code,
-				"message":     capErrorMessage(upErr.Error()),
-				"status_code": upErr.StatusCode,
-				"retry_after": upErr.RetryAfter,
-			},
-		}, true)
+		errObj := map[string]any{
+			"code":    code,
+			"message": capErrorMessage(upErr.Error()),
+		}
+		if upErr.StatusCode > 0 {
+			errObj["status_code"] = upErr.StatusCode
+		}
+		if upErr.RetryAfter != "" {
+			errObj["retry_after"] = upErr.RetryAfter
+		}
+		return toolJSONResponse(id, map[string]any{"error": errObj}, true)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		msg := "upstream request timed out"

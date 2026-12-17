@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -21,6 +23,15 @@ const (
 	maxWarnings    = 32
 )
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+func stripSingleUTF8BOM(data []byte) []byte {
+	if bytes.HasPrefix(data, utf8BOM) {
+		return data[len(utf8BOM):]
+	}
+	return data
+}
+
 func newSafeXMLDecoder(data []byte) *xml.Decoder {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	// Strict XML parsing with no custom or external entity expansion.
@@ -30,36 +41,170 @@ func newSafeXMLDecoder(data []byte) *xml.Decoder {
 }
 
 type xmlReader struct {
-	ctx      context.Context
-	dec      *xml.Decoder
-	depth    int
-	elements int
-	tokens   int
+	ctx         context.Context
+	data        []byte
+	dec         *xml.Decoder
+	depth       int
+	elements    int
+	tokens      int
+	sawAnyToken bool
+	sawXMLDecl  bool
 }
 
-func newXMLReader(ctx context.Context, data []byte) *xmlReader {
+func newXMLReader(ctx context.Context, data []byte) (*xmlReader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &xmlReader{
-		ctx: ctx,
-		dec: newSafeXMLDecoder(data),
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if !utf8.Valid(data) {
+		return nil, &UpstreamError{Message: "malformed XML: response contained invalid UTF-8"}
+	}
+	clean := stripSingleUTF8BOM(data)
+	return &xmlReader{
+		ctx:  ctx,
+		data: clean,
+		dec:  newSafeXMLDecoder(clean),
+	}, nil
+}
+
+func hasDuplicateAttr(attrs []xml.Attr) bool {
+	n := len(attrs)
+	if n <= 1 {
+		return false
+	}
+	if n <= 8 {
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				if attrs[i].Name == attrs[j].Name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	seen := make(map[xml.Name]struct{}, n)
+	for _, a := range attrs {
+		if _, dup := seen[a.Name]; dup {
+			return true
+		}
+		seen[a.Name] = struct{}{}
+	}
+	return false
+}
+
+// validateXMLDecl strictly validates an <?xml ...?> declaration per XML 1.0 and UTF-8 policy.
+func validateXMLDecl(inst []byte) error {
+	s := strings.TrimSpace(string(inst))
+	if s == "" {
+		return &UpstreamError{Message: "malformed XML: empty XML declaration"}
+	}
+	var (
+		seenVersion    bool
+		seenEncoding   bool
+		seenStandalone bool
+		pos            int
+	)
+	skipWS := func() int {
+		start := pos
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') {
+			pos++
+		}
+		return pos - start
+	}
+	for pos < len(s) {
+		if pos > 0 {
+			if skipWS() == 0 {
+				return &UpstreamError{Message: "malformed XML: missing whitespace in XML declaration"}
+			}
+			if pos >= len(s) {
+				break
+			}
+		}
+		nameStart := pos
+		for pos < len(s) && s[pos] >= 'a' && s[pos] <= 'z' {
+			pos++
+		}
+		name := s[nameStart:pos]
+		if name == "" {
+			return &UpstreamError{Message: "malformed XML: invalid pseudo-attribute in XML declaration"}
+		}
+		skipWS()
+		if pos >= len(s) || s[pos] != '=' {
+			return &UpstreamError{Message: "malformed XML: expected '=' in XML declaration"}
+		}
+		pos++
+		skipWS()
+		if pos >= len(s) || (s[pos] != '"' && s[pos] != '\'') {
+			return &UpstreamError{Message: "malformed XML: expected quoted value in XML declaration"}
+		}
+		quote := s[pos]
+		pos++
+		valStart := pos
+		for pos < len(s) && s[pos] != quote {
+			pos++
+		}
+		if pos >= len(s) {
+			return &UpstreamError{Message: "malformed XML: unterminated value in XML declaration"}
+		}
+		val := s[valStart:pos]
+		pos++
+
+		switch name {
+		case "version":
+			if seenVersion || seenEncoding || seenStandalone {
+				return &UpstreamError{Message: "malformed XML: invalid version placement in XML declaration"}
+			}
+			if val != "1.0" && val != "1.1" {
+				return &UpstreamError{Message: "malformed XML: unsupported XML version"}
+			}
+			seenVersion = true
+		case "encoding":
+			if !seenVersion || seenEncoding || seenStandalone {
+				return &UpstreamError{Message: "malformed XML: invalid encoding placement in XML declaration"}
+			}
+			if !strings.EqualFold(val, "UTF-8") {
+				return &UpstreamError{Message: "unsupported XML encoding declaration (expected UTF-8)"}
+			}
+			seenEncoding = true
+		case "standalone":
+			if !seenVersion || seenStandalone {
+				return &UpstreamError{Message: "malformed XML: invalid standalone placement in XML declaration"}
+			}
+			if val != "yes" && val != "no" {
+				return &UpstreamError{Message: "malformed XML: invalid standalone value in XML declaration"}
+			}
+			seenStandalone = true
+		default:
+			return &UpstreamError{Message: "malformed XML: unknown pseudo-attribute in XML declaration"}
+		}
+	}
+	if !seenVersion {
+		return &UpstreamError{Message: "malformed XML: XML declaration missing version"}
+	}
+	return nil
 }
 
 func (r *xmlReader) nextToken() (xml.Token, error) {
-	r.tokens++
-	if r.tokens&63 == 0 {
+	if r.tokens == 0 || r.tokens&63 == 0 {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
+	r.tokens++
+	prevOffset := r.dec.InputOffset()
 	tok, err := r.dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	switch tok.(type) {
+	curOffset := r.dec.InputOffset()
+
+	switch t := tok.(type) {
 	case xml.StartElement:
+		if hasDuplicateAttr(t.Attr) {
+			return nil, &UpstreamError{Message: "malformed XML: duplicate attribute on element"}
+		}
 		r.depth++
 		if r.depth > maxXMLDepth {
 			return nil, &UpstreamError{Message: fmt.Sprintf("XML nesting depth exceeded %d-level safety limit", maxXMLDepth)}
@@ -70,7 +215,30 @@ func (r *xmlReader) nextToken() (xml.Token, error) {
 		}
 	case xml.EndElement:
 		r.depth--
+	case xml.Directive:
+		return nil, &UpstreamError{Message: "malformed XML: unexpected directive"}
+	case xml.ProcInst:
+		if strings.EqualFold(t.Target, "xml") {
+			if r.sawAnyToken || r.sawXMLDecl || r.depth != 0 || t.Target != "xml" {
+				return nil, &UpstreamError{Message: "malformed XML: misplaced or duplicate XML declaration"}
+			}
+			if err := validateXMLDecl(t.Inst); err != nil {
+				return nil, err
+			}
+			r.sawXMLDecl = true
+		}
+	case xml.CharData:
+		if r.depth == 0 {
+			if prevOffset < 0 || curOffset > int64(len(r.data)) || curOffset < prevOffset {
+				return nil, &UpstreamError{Message: "malformed XML: unexpected content outside root element"}
+			}
+			rawSpan := r.data[prevOffset:curOffset]
+			if !isXMLWhitespaceBytes(rawSpan) {
+				return nil, &UpstreamError{Message: "malformed XML: unexpected non-whitespace or CDATA outside root element"}
+			}
+		}
 	}
+	r.sawAnyToken = true
 	return tok, nil
 }
 
@@ -107,8 +275,8 @@ func (r *xmlReader) readRootStart(kind string) (xml.StartElement, error) {
 			if !isXMLWhitespaceBytes(t) {
 				return xml.StartElement{}, &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected content before root element", kind)}
 			}
-		case xml.Comment, xml.ProcInst, xml.Directive:
-			// Permitted in XML prolog.
+		case xml.Comment, xml.ProcInst:
+			// Permitted in XML prolog (xml declaration validated in nextToken).
 		default:
 			return xml.StartElement{}, &UpstreamError{Message: fmt.Sprintf("malformed %s XML from Senado de España", kind)}
 		}
@@ -119,6 +287,9 @@ func (r *xmlReader) verifyTrailingEOF(kind string) error {
 	for {
 		tok, err := r.nextToken()
 		if errors.Is(err, io.EOF) {
+			if cerr := r.ctx.Err(); cerr != nil {
+				return cerr
+			}
 			return nil
 		}
 		if err != nil {
@@ -130,24 +301,97 @@ func (r *xmlReader) verifyTrailingEOF(kind string) error {
 				return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected trailing text after root element", kind)}
 			}
 		case xml.Comment, xml.ProcInst:
-			// Permitted in XML Misc after root element.
+			// Permitted in XML Misc after root element (xml PI rejected in nextToken).
 		default:
 			return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected content after root element", kind)}
 		}
 	}
 }
 
+func isErrorElementName(local string) bool {
+	switch strings.ToLower(strings.TrimSpace(local)) {
+	case "error", "errores", "errors", "fault", "exception", "mensajeerror", "errormsg", "errormessage":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *xmlReader) skipElement(kind string) error {
 	targetDepth := r.depth - 1
 	for r.depth > targetDepth {
-		if _, err := r.nextToken(); err != nil {
+		tok, err := r.nextToken()
+		if err != nil {
 			return wrapXMLReadErr(err, kind)
+		}
+		if se, ok := tok.(xml.StartElement); ok && isErrorElementName(se.Name.Local) {
+			return &UpstreamError{Message: fmt.Sprintf("upstream %s XML returned an error element (<%s>)", kind, se.Name.Local)}
 		}
 	}
 	return nil
 }
 
-func (r *xmlReader) readElementText(kind string) (string, error) {
+// skipAndClassifyUnknown skips an unknown direct child element of a dataset root container.
+// It rejects nested error elements and reports whether the element had child elements (complex/record-like).
+func (r *xmlReader) skipAndClassifyUnknown(kind string) (hasChildren bool, err error) {
+	targetDepth := r.depth - 1
+	for r.depth > targetDepth {
+		tok, err := r.nextToken()
+		if err != nil {
+			return false, wrapXMLReadErr(err, kind)
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			hasChildren = true
+			if isErrorElementName(se.Name.Local) {
+				return true, &UpstreamError{Message: fmt.Sprintf("upstream %s XML returned an error element (<%s>)", kind, se.Name.Local)}
+			}
+		}
+	}
+	return hasChildren, nil
+}
+
+// handleUnknownContainerChild validates an unexpected direct child element inside a dataset root.
+// It rejects namespaces, error nodes, case-mismatched record tags, complex unknown record structures,
+// and repeated unknown elements, while allowing single harmless scalar metadata tags when records exist.
+func (r *xmlReader) handleUnknownContainerChild(se xml.StartElement, kind, expectedRecord string, unknownCounts map[string]int) error {
+	if se.Name.Space != "" {
+		return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected namespaced element <%s>", kind, se.Name.Local)}
+	}
+	if isErrorElementName(se.Name.Local) {
+		return &UpstreamError{Message: fmt.Sprintf("upstream %s XML returned an error element (<%s>)", kind, se.Name.Local)}
+	}
+	if expectedRecord != "" && strings.EqualFold(se.Name.Local, expectedRecord) && se.Name.Local != expectedRecord {
+		return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: incompatible record element <%s> (expected <%s>)", kind, se.Name.Local, expectedRecord)}
+	}
+	hasChildren, err := r.skipAndClassifyUnknown(kind)
+	if err != nil {
+		return err
+	}
+	if hasChildren {
+		return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected structured element <%s>", kind, se.Name.Local)}
+	}
+	unknownCounts[se.Name.Local]++
+	if unknownCounts[se.Name.Local] > 1 {
+		return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected repeated element <%s>", kind, se.Name.Local)}
+	}
+	return nil
+}
+
+func checkContainerToken(tok xml.Token, kind string) (xml.StartElement, bool, error) {
+	switch t := tok.(type) {
+	case xml.StartElement:
+		return t, true, nil
+	case xml.CharData:
+		if !isXMLWhitespaceBytes(t) {
+			return xml.StartElement{}, false, &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected text content inside container", kind)}
+		}
+	}
+	return xml.StartElement{}, false, nil
+}
+
+// readElementText reads scalar text content of the current element, preserving adjacent text/CDATA
+// and comments while rejecting any nested child elements (M06).
+func (r *xmlReader) readElementText(kind, elemName string) (string, error) {
 	targetDepth := r.depth - 1
 	var sb strings.Builder
 	for r.depth > targetDepth {
@@ -155,11 +399,34 @@ func (r *xmlReader) readElementText(kind string) (string, error) {
 		if err != nil {
 			return "", wrapXMLReadErr(err, kind)
 		}
-		if cd, ok := tok.(xml.CharData); ok {
-			sb.Write(cd)
+		switch t := tok.(type) {
+		case xml.CharData:
+			sb.Write(t)
+		case xml.StartElement:
+			return "", &UpstreamError{Message: fmt.Sprintf("malformed %s XML: unexpected nested element <%s> inside scalar <%s>", kind, t.Name.Local, elemName)}
+		case xml.Comment, xml.EndElement:
+			// Permitted inside scalar elements.
 		}
 	}
 	return sb.String(), nil
+}
+
+type scalarTracker struct {
+	vals map[string]string
+}
+
+func (st *scalarTracker) set(field, val, kind string) error {
+	if st.vals == nil {
+		st.vals = make(map[string]string, 8)
+	}
+	if prev, exists := st.vals[field]; exists {
+		if prev != val {
+			return &UpstreamError{Message: fmt.Sprintf("malformed %s XML: conflicting duplicate <%s> elements", kind, field)}
+		}
+		return nil
+	}
+	st.vals[field] = val
+	return nil
 }
 
 func getAttr(attrs []xml.Attr, local string) (string, bool) {
@@ -202,26 +469,55 @@ func (w *warningCollector) slice() []string {
 	return w.items
 }
 
+// cleanSingleLine collapses all whitespace runs to a single space without intermediate slice allocations.
 func cleanSingleLine(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	return strings.Join(strings.Fields(s), " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	return b.String()
 }
 
+// cleanMultiline streams line-by-line normalization into a single Builder without line-count slice allocations (M11).
 func cleanMultiline(raw string) string {
-	s := strings.ReplaceAll(raw, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if t != "" {
-			out = append(out, t)
+	var b strings.Builder
+	n := len(raw)
+	i := 0
+	for i < n {
+		start := i
+		for i < n && raw[i] != '\n' && raw[i] != '\r' {
+			i++
+		}
+		line := strings.TrimSpace(raw[start:i])
+		if line != "" {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(line)
+		}
+		if i < n {
+			if raw[i] == '\r' && i+1 < n && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
 		}
 	}
-	return strings.Join(out, "\n")
+	return b.String()
 }
 
 func buildFullName(first, last string) string {
@@ -237,20 +533,24 @@ func buildFullName(first, last string) string {
 	}
 }
 
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseOptionalNonNegInt(raw, field string) (*int, string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, ""
 	}
-	// Senado XML integers are plain base-10 digits (sometimes zero-padded like "01" for session numbers).
-	allDigits := true
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if !allDigits || len(s) > 10 {
+	if !isDigitsOnly(s) || len(s) > 10 {
 		return nil, fmt.Sprintf("omitted unparseable integer in <%s>", field)
 	}
 	v, err := strconv.Atoi(s)
@@ -260,42 +560,73 @@ func parseOptionalNonNegInt(raw, field string) (*int, string) {
 	return &v, ""
 }
 
-// normalizeSpanishDate converts DD/MM/YYYY (or DD-MM-YYYY) to ISO YYYY-MM-DD,
-// passes through valid YYYY-MM-DD, and returns (cleaned, false) if unrecognized.
-func normalizeSpanishDate(raw string) (string, bool) {
+// normalizeSpanishDate strictly validates complete supported date and timestamp layouts,
+// returning (normalizedDisplay, strictISODate, valid). It never accepts trailing garbage
+// or invalid clock times (M07).
+func normalizeSpanishDate(raw string) (string, string, bool) {
 	s := cleanSingleLine(raw)
 	if s == "" {
-		return "", true
+		return "", "", true
 	}
 	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
 		if t, err := time.Parse("2006-01-02", s); err == nil && t.Format("2006-01-02") == s {
-			return s, true
+			return s, s, true
 		}
-		return s, false
+		return s, "", false
 	}
 	if len(s) == 10 && s[2] == '/' && s[5] == '/' {
 		if t, err := time.Parse("02/01/2006", s); err == nil && t.Format("02/01/2006") == s {
-			return t.Format("2006-01-02"), true
+			iso := t.Format("2006-01-02")
+			return iso, iso, true
 		}
-		return s, false
+		return s, "", false
 	}
 	if len(s) == 10 && s[2] == '-' && s[5] == '-' {
 		if t, err := time.Parse("02-01-2006", s); err == nil && t.Format("02-01-2006") == s {
-			return t.Format("2006-01-02"), true
+			iso := t.Format("2006-01-02")
+			return iso, iso, true
 		}
-		return s, false
+		return s, "", false
 	}
-	// Handle DD/MM/YYYY HH:MM:SS timestamps (common in fecha_informe attributes)
-	if len(s) >= 10 && s[2] == '/' && s[5] == '/' {
-		datePart := s[:10]
-		if t, err := time.Parse("02/01/2006", datePart); err == nil && t.Format("02/01/2006") == datePart {
-			if len(s) == 10 {
-				return t.Format("2006-01-02"), true
-			}
-			return t.Format("2006-01-02") + s[10:], true
+	// Complete DD/MM/YYYY HH:MM:SS or DD/MM/YYYY HH:MM timestamps.
+	if len(s) == 19 && s[2] == '/' && s[5] == '/' && s[10] == ' ' {
+		if t, err := time.Parse("02/01/2006 15:04:05", s); err == nil && t.Format("02/01/2006 15:04:05") == s {
+			iso := t.Format("2006-01-02")
+			return iso + s[10:], iso, true
 		}
+		return s, "", false
 	}
-	return s, false
+	if len(s) == 16 && s[2] == '/' && s[5] == '/' && s[10] == ' ' {
+		if t, err := time.Parse("02/01/2006 15:04", s); err == nil && t.Format("02/01/2006 15:04") == s {
+			iso := t.Format("2006-01-02")
+			return iso + s[10:], iso, true
+		}
+		return s, "", false
+	}
+	// Complete YYYY-MM-DD HH:MM:SS or YYYY-MM-DD HH:MM timestamps.
+	if len(s) == 19 && s[4] == '-' && s[7] == '-' && s[10] == ' ' {
+		if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil && t.Format("2006-01-02 15:04:05") == s {
+			iso := t.Format("2006-01-02")
+			return s, iso, true
+		}
+		return s, "", false
+	}
+	if len(s) == 16 && s[4] == '-' && s[7] == '-' && s[10] == ' ' {
+		if t, err := time.Parse("2006-01-02 15:04", s); err == nil && t.Format("2006-01-02 15:04") == s {
+			iso := t.Format("2006-01-02")
+			return s, iso, true
+		}
+		return s, "", false
+	}
+	// Complete RFC3339 timestamps (e.g. 2025-01-02T10:30:00Z).
+	if len(s) >= 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			iso := t.Format("2006-01-02")
+			return s, iso, true
+		}
+		return s, "", false
+	}
+	return s, "", false
 }
 
 // normalizeSenadoURL validates an upstream Senado URL or resolves a relative Senado path ("/...").
@@ -326,7 +657,45 @@ func normalizeSenadoURL(raw string) (string, bool) {
 	return u.String(), true
 }
 
-// normalizePartyURL accepts valid http(s) URLs or clean scheme-less party domains like "www.pp.es".
+func isValidBareHostname(host string) bool {
+	if len(host) < 3 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return false
+	}
+	for i := 0; i < len(tld); i++ {
+		c := tld[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePartyURL accepts valid http(s) URLs or strict scheme-less party domains like "www.pp.es" (L09).
 func normalizePartyURL(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -339,11 +708,10 @@ func normalizePartyURL(raw string) (string, bool) {
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		return normalizeSenadoURL(s)
 	}
-	// Reject any other explicit scheme (javascript:, data:, file:, etc.)
-	if strings.Contains(s, ":") {
+	if strings.ContainsAny(s, ":/?#\\") {
 		return "", false
 	}
-	if strings.Contains(s, ".") && !strings.HasPrefix(s, "/") && !strings.HasPrefix(s, ".") {
+	if isValidBareHostname(s) {
 		return s, true
 	}
 	return "", false
@@ -352,16 +720,20 @@ func normalizePartyURL(raw string) (string, bool) {
 // --- 1. tipoFich=4: Parliamentary Groups & Parties (<GruposYpartidos>) ---
 
 type parsedGroups struct {
-	Groups   []ParliamentaryGroup
-	Warnings []string
+	LegislatureXML string
+	Groups         []ParliamentaryGroup
+	Warnings       []string
 }
 
 // ParseGroupsXML parses tipoFich=4 (<GruposYpartidos>) in a single streaming pass through EOF.
 func ParseGroupsXML(ctx context.Context, data []byte) (parsedGroups, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedGroups{}, &UpstreamError{Message: "empty groups XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedGroups{}, err
+	}
 	root, err := r.readRootStart("groups")
 	if err != nil {
 		return parsedGroups{}, err
@@ -375,7 +747,12 @@ func ParseGroupsXML(ctx context.Context, data []byte) (parsedGroups, error) {
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
+		rootScalars  scalarTracker
 	)
+	if attr, ok := getAttr(root.Attr, "legislatura"); ok {
+		out.LegislatureXML = cleanSingleLine(attr)
+	}
 
 	rootDepth := r.depth
 	for r.depth >= rootDepth {
@@ -383,11 +760,25 @@ func ParseGroupsXML(ctx context.Context, data []byte) (parsedGroups, error) {
 		if err != nil {
 			return parsedGroups{}, wrapXMLReadErr(err, "groups")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "groups")
+		if err != nil {
+			return parsedGroups{}, err
+		}
 		if !ok {
 			continue
 		}
-		if se.Name.Space == "" && se.Name.Local == "Grupo" {
+		switch {
+		case se.Name.Space == "" && se.Name.Local == "legislatura":
+			txt, err := r.readElementText("groups", "legislatura")
+			if err != nil {
+				return parsedGroups{}, err
+			}
+			val := cleanSingleLine(txt)
+			if err := rootScalars.set("legislatura", val, "groups"); err != nil {
+				return parsedGroups{}, err
+			}
+			out.LegislatureXML = val
+		case se.Name.Space == "" && se.Name.Local == "Grupo":
 			totalSeen++
 			if totalSeen > maxXMLRecords {
 				return parsedGroups{}, &UpstreamError{Message: fmt.Sprintf("groups XML exceeded %d-record safety limit", maxXMLRecords)}
@@ -401,14 +792,17 @@ func ParseGroupsXML(ctx context.Context, data []byte) (parsedGroups, error) {
 				continue
 			}
 			out.Groups = append(out.Groups, grp)
-		} else {
-			if err := r.skipElement("groups"); err != nil {
+		default:
+			if err := r.handleUnknownContainerChild(se, "groups", "Grupo", unknownRoot); err != nil {
 				return parsedGroups{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("groups"); err != nil {
 		return parsedGroups{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedGroups{}, &UpstreamError{Message: "malformed groups XML: root contained unexpected child elements and no <Grupo> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <Grupo> element(s)", skippedEmpty))
@@ -421,26 +815,42 @@ func ParseGroupsXML(ctx context.Context, data []byte) (parsedGroups, error) {
 }
 
 func parseGroupElement(r *xmlReader, warns *warningCollector) (ParliamentaryGroup, bool, error) {
-	var grp ParliamentaryGroup
+	var (
+		grp       ParliamentaryGroup
+		hdrFields scalarTracker
+		rawParty  int
+	)
 	grpDepth := r.depth
 	for r.depth >= grpDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return ParliamentaryGroup{}, false, wrapXMLReadErr(err, "groups")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "groups")
+		if err != nil {
+			return ParliamentaryGroup{}, false, err
+		}
 		if !ok {
 			continue
 		}
-		switch {
-		case se.Name.Space == "" && se.Name.Local == "datosCabecera":
+		if se.Name.Space != "" {
+			return ParliamentaryGroup{}, false, &UpstreamError{Message: fmt.Sprintf("malformed groups XML: unexpected namespaced element <%s>", se.Name.Local)}
+		}
+		if isErrorElementName(se.Name.Local) {
+			return ParliamentaryGroup{}, false, &UpstreamError{Message: fmt.Sprintf("upstream groups XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		switch se.Name.Local {
+		case "datosCabecera":
 			cabDepth := r.depth
 			for r.depth >= cabDepth {
 				ctok, err := r.nextToken()
 				if err != nil {
 					return ParliamentaryGroup{}, false, wrapXMLReadErr(err, "groups")
 				}
-				cse, ok := ctok.(xml.StartElement)
+				cse, ok, err := checkContainerToken(ctok, "groups")
+				if err != nil {
+					return ParliamentaryGroup{}, false, err
+				}
 				if !ok {
 					continue
 				}
@@ -450,76 +860,100 @@ func parseGroupElement(r *xmlReader, warns *warningCollector) (ParliamentaryGrou
 					}
 					continue
 				}
-				txt, err := r.readElementText("groups")
+				if isErrorElementName(cse.Name.Local) {
+					return ParliamentaryGroup{}, false, &UpstreamError{Message: fmt.Sprintf("upstream groups XML returned an error element (<%s>)", cse.Name.Local)}
+				}
+				txt, err := r.readElementText("groups", cse.Name.Local)
 				if err != nil {
 					return ParliamentaryGroup{}, false, err
 				}
 				switch cse.Name.Local {
 				case "codigo":
-					if grp.Code == "" {
-						grp.Code = cleanSingleLine(txt)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("codigo", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					grp.Code = val
 				case "nombre":
-					if grp.Name == "" {
-						grp.Name = cleanSingleLine(txt)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("nombre", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					grp.Name = val
 				case "siglas":
-					if grp.Acronym == "" {
-						grp.Acronym = cleanSingleLine(txt)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("siglas", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					grp.Acronym = val
 				case "notasWeb":
-					if grp.WebNotes == "" {
-						grp.WebNotes = cleanMultiline(txt)
+					val := cleanMultiline(txt)
+					if err := hdrFields.set("notasWeb", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					grp.WebNotes = val
 				case "fechaConstitucion":
-					if grp.ConstitutionDate == "" {
-						norm, ok := normalizeSpanishDate(txt)
-						grp.ConstitutionDate = norm
-						if !ok {
-							warns.add("preserved unparsed date in <fechaConstitucion>")
-						}
+					norm, _, valid := normalizeSpanishDate(txt)
+					if err := hdrFields.set("fechaConstitucion", norm, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
+					}
+					grp.ConstitutionDate = norm
+					if !valid {
+						warns.add("preserved unparsed date in <fechaConstitucion>")
 					}
 				case "fechaBaja":
-					if grp.DissolutionDate == "" {
-						norm, ok := normalizeSpanishDate(txt)
-						grp.DissolutionDate = norm
-						if !ok {
-							warns.add("preserved unparsed date in <fechaBaja>")
-						}
+					norm, _, valid := normalizeSpanishDate(txt)
+					if err := hdrFields.set("fechaBaja", norm, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
+					}
+					grp.DissolutionDate = norm
+					if !valid {
+						warns.add("preserved unparsed date in <fechaBaja>")
 					}
 				case "total":
-					if grp.TotalSenators == nil {
-						v, w := parseOptionalNonNegInt(txt, "total")
-						grp.TotalSenators = v
-						warns.add(w)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("total", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					v, w := parseOptionalNonNegInt(txt, "total")
+					grp.TotalSenators = v
+					warns.add(w)
 				case "totalElectos":
-					if grp.ElectedSenators == nil {
-						v, w := parseOptionalNonNegInt(txt, "totalElectos")
-						grp.ElectedSenators = v
-						warns.add(w)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("totalElectos", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					v, w := parseOptionalNonNegInt(txt, "totalElectos")
+					grp.ElectedSenators = v
+					warns.add(w)
 				case "totalDesignados":
-					if grp.AppointedSenators == nil {
-						v, w := parseOptionalNonNegInt(txt, "totalDesignados")
-						grp.AppointedSenators = v
-						warns.add(w)
+					val := cleanSingleLine(txt)
+					if err := hdrFields.set("totalDesignados", val, "groups"); err != nil {
+						return ParliamentaryGroup{}, false, err
 					}
+					v, w := parseOptionalNonNegInt(txt, "totalDesignados")
+					grp.AppointedSenators = v
+					warns.add(w)
 				}
 			}
-		case se.Name.Space == "" && se.Name.Local == "listaPartidosPoliticos":
+		case "listaPartidosPoliticos":
+			grp.PartiesPresent = true
 			listDepth := r.depth
 			for r.depth >= listDepth {
 				ptok, err := r.nextToken()
 				if err != nil {
 					return ParliamentaryGroup{}, false, wrapXMLReadErr(err, "groups")
 				}
-				pse, ok := ptok.(xml.StartElement)
+				pse, ok, err := checkContainerToken(ptok, "groups")
+				if err != nil {
+					return ParliamentaryGroup{}, false, err
+				}
 				if !ok {
 					continue
 				}
 				if pse.Name.Space == "" && pse.Name.Local == "partido" {
-					if len(grp.Parties) >= maxSubItems {
+					rawParty++
+					if rawParty > maxSubItems {
 						return ParliamentaryGroup{}, false, &UpstreamError{Message: fmt.Sprintf("group party list exceeded %d-item safety limit", maxSubItems)}
 					}
 					party, empty, err := parsePartyElement(r, warns)
@@ -530,6 +964,9 @@ func parseGroupElement(r *xmlReader, warns *warningCollector) (ParliamentaryGrou
 						grp.Parties = append(grp.Parties, party)
 					}
 				} else {
+					if isErrorElementName(pse.Name.Local) {
+						return ParliamentaryGroup{}, false, &UpstreamError{Message: fmt.Sprintf("upstream groups XML returned an error element (<%s>)", pse.Name.Local)}
+					}
 					if err := r.skipElement("groups"); err != nil {
 						return ParliamentaryGroup{}, false, err
 					}
@@ -541,21 +978,30 @@ func parseGroupElement(r *xmlReader, warns *warningCollector) (ParliamentaryGrou
 			}
 		}
 	}
-	if grp.Code == "" && grp.Name == "" && grp.Acronym == "" {
+	if grp.Code == "" && grp.Name == "" && grp.Acronym == "" &&
+		grp.WebNotes == "" && grp.ConstitutionDate == "" && grp.DissolutionDate == "" &&
+		grp.TotalSenators == nil && grp.ElectedSenators == nil && grp.AppointedSenators == nil &&
+		len(grp.Parties) == 0 {
 		return ParliamentaryGroup{}, true, nil
 	}
 	return grp, false, nil
 }
 
 func parsePartyElement(r *xmlReader, warns *warningCollector) (PoliticalParty, bool, error) {
-	var p PoliticalParty
+	var (
+		p      PoliticalParty
+		fields scalarTracker
+	)
 	pDepth := r.depth
 	for r.depth >= pDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return PoliticalParty{}, false, wrapXMLReadErr(err, "groups")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "groups")
+		if err != nil {
+			return PoliticalParty{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -565,52 +1011,72 @@ func parsePartyElement(r *xmlReader, warns *warningCollector) (PoliticalParty, b
 			}
 			continue
 		}
-		txt, err := r.readElementText("groups")
+		if isErrorElementName(se.Name.Local) {
+			return PoliticalParty{}, false, &UpstreamError{Message: fmt.Sprintf("upstream groups XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("groups", se.Name.Local)
 		if err != nil {
 			return PoliticalParty{}, false, err
 		}
 		switch se.Name.Local {
 		case "partidoCod":
-			if p.Code == "" {
-				p.Code = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoCod", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			p.Code = val
 		case "partidoSiglas":
-			if p.Acronym == "" {
-				p.Acronym = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoSiglas", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			p.Acronym = val
 		case "partidoNombre":
-			if p.Name == "" {
-				p.Name = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoNombre", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			p.Name = val
 		case "partidoUrl":
-			if p.URL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizePartyURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("partidoUrl", rawTrim, "groups"); err != nil {
+				return PoliticalParty{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizePartyURL(rawTrim); ok {
 					p.URL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <partidoUrl>")
 				}
 			}
 		case "partidoTotal":
-			if p.TotalSenators == nil {
-				v, w := parseOptionalNonNegInt(txt, "partidoTotal")
-				p.TotalSenators = v
-				warns.add(w)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoTotal", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			v, w := parseOptionalNonNegInt(txt, "partidoTotal")
+			p.TotalSenators = v
+			warns.add(w)
 		case "partidoTotalElectos":
-			if p.ElectedSenators == nil {
-				v, w := parseOptionalNonNegInt(txt, "partidoTotalElectos")
-				p.ElectedSenators = v
-				warns.add(w)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoTotalElectos", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			v, w := parseOptionalNonNegInt(txt, "partidoTotalElectos")
+			p.ElectedSenators = v
+			warns.add(w)
 		case "partidoTotalDesignados":
-			if p.AppointedSenators == nil {
-				v, w := parseOptionalNonNegInt(txt, "partidoTotalDesignados")
-				p.AppointedSenators = v
-				warns.add(w)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoTotalDesignados", val, "groups"); err != nil {
+				return PoliticalParty{}, false, err
 			}
+			v, w := parseOptionalNonNegInt(txt, "partidoTotalDesignados")
+			p.AppointedSenators = v
+			warns.add(w)
 		}
 	}
-	if p.Code == "" && p.Name == "" && p.Acronym == "" {
+	if p.Code == "" && p.Name == "" && p.Acronym == "" && p.URL == "" &&
+		p.TotalSenators == nil && p.ElectedSenators == nil && p.AppointedSenators == nil {
 		return PoliticalParty{}, true, nil
 	}
 	return p, false, nil
@@ -625,10 +1091,13 @@ type parsedOrganigrama struct {
 
 // ParseOrganigramaXML parses tipoFich=5 (<Organigrama>) in a single streaming pass through EOF.
 func ParseOrganigramaXML(ctx context.Context, data []byte) (parsedOrganigrama, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedOrganigrama{}, &UpstreamError{Message: "empty organigrama XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedOrganigrama{}, err
+	}
 	root, err := r.readRootStart("organigrama")
 	if err != nil {
 		return parsedOrganigrama{}, err
@@ -642,6 +1111,7 @@ func ParseOrganigramaXML(ctx context.Context, data []byte) (parsedOrganigrama, e
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
 	)
 
 	rootDepth := r.depth
@@ -650,7 +1120,10 @@ func ParseOrganigramaXML(ctx context.Context, data []byte) (parsedOrganigrama, e
 		if err != nil {
 			return parsedOrganigrama{}, wrapXMLReadErr(err, "organigrama")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "organigrama")
+		if err != nil {
+			return parsedOrganigrama{}, err
+		}
 		if !ok {
 			continue
 		}
@@ -669,13 +1142,16 @@ func ParseOrganigramaXML(ctx context.Context, data []byte) (parsedOrganigrama, e
 			}
 			out.Units = append(out.Units, unit)
 		} else {
-			if err := r.skipElement("organigrama"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "organigrama", "dependencia", unknownRoot); err != nil {
 				return parsedOrganigrama{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("organigrama"); err != nil {
 		return parsedOrganigrama{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedOrganigrama{}, &UpstreamError{Message: "malformed organigrama XML: root contained unexpected child elements and no <dependencia> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <dependencia> element(s)", skippedEmpty))
@@ -688,14 +1164,20 @@ func ParseOrganigramaXML(ctx context.Context, data []byte) (parsedOrganigrama, e
 }
 
 func parseDependenciaElement(r *xmlReader, warns *warningCollector) (OrganigramaUnit, bool, error) {
-	var u OrganigramaUnit
+	var (
+		u      OrganigramaUnit
+		fields scalarTracker
+	)
 	depDepth := r.depth
 	for r.depth >= depDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return OrganigramaUnit{}, false, wrapXMLReadErr(err, "organigrama")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "organigrama")
+		if err != nil {
+			return OrganigramaUnit{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -705,52 +1187,75 @@ func parseDependenciaElement(r *xmlReader, warns *warningCollector) (Organigrama
 			}
 			continue
 		}
-		txt, err := r.readElementText("organigrama")
+		if isErrorElementName(se.Name.Local) {
+			return OrganigramaUnit{}, false, &UpstreamError{Message: fmt.Sprintf("upstream organigrama XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("organigrama", se.Name.Local)
 		if err != nil {
 			return OrganigramaUnit{}, false, err
 		}
 		switch se.Name.Local {
 		case "nivel":
-			if u.Level == nil {
-				v, w := parseOptionalNonNegInt(txt, "nivel")
-				u.Level = v
-				warns.add(w)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nivel", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			v, w := parseOptionalNonNegInt(txt, "nivel")
+			u.Level = v
+			warns.add(w)
 		case "nombreOficial":
-			if u.OfficialName == "" {
-				u.OfficialName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombreOficial", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.OfficialName = val
 		case "nombre":
-			if u.Name == "" {
-				u.Name = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombre", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.Name = val
 		case "codigo":
-			if u.Code == "" {
-				u.Code = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("codigo", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.Code = val
 		case "codigoPadre":
-			if u.ParentCode == "" {
-				u.ParentCode = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("codigoPadre", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.ParentCode = val
 		case "tipoDependencia":
-			if u.UnitType == "" {
-				u.UnitType = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("tipoDependencia", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.UnitType = val
 		case "jefe":
-			if u.Head == "" {
-				u.Head = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("jefe", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.Head = val
 		case "dirCorreo":
-			if u.Email == "" {
-				u.Email = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("dirCorreo", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.Email = val
 		case "numTelefono":
-			if u.Phone == "" {
-				u.Phone = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("numTelefono", val, "organigrama"); err != nil {
+				return OrganigramaUnit{}, false, err
 			}
+			u.Phone = val
 		}
 	}
-	if u.Code == "" && u.Name == "" && u.OfficialName == "" {
+	if u.Code == "" && u.Name == "" && u.OfficialName == "" &&
+		u.ParentCode == "" && u.UnitType == "" && u.Head == "" &&
+		u.Email == "" && u.Phone == "" && u.Level == nil {
 		return OrganigramaUnit{}, true, nil
 	}
 	return u, false, nil
@@ -766,10 +1271,13 @@ type parsedCommittees struct {
 
 // ParseCommitteesXML parses tipoFich=7 (<listaComisiones>) in a single streaming pass through EOF.
 func ParseCommitteesXML(ctx context.Context, data []byte) (parsedCommittees, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedCommittees{}, &UpstreamError{Message: "empty committees XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedCommittees{}, err
+	}
 	root, err := r.readRootStart("committees")
 	if err != nil {
 		return parsedCommittees{}, err
@@ -783,6 +1291,8 @@ func ParseCommitteesXML(ctx context.Context, data []byte) (parsedCommittees, err
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
+		rootScalars  scalarTracker
 	)
 
 	rootDepth := r.depth
@@ -791,19 +1301,24 @@ func ParseCommitteesXML(ctx context.Context, data []byte) (parsedCommittees, err
 		if err != nil {
 			return parsedCommittees{}, wrapXMLReadErr(err, "committees")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "committees")
+		if err != nil {
+			return parsedCommittees{}, err
+		}
 		if !ok {
 			continue
 		}
 		switch {
 		case se.Name.Space == "" && se.Name.Local == "legislatura":
-			txt, err := r.readElementText("committees")
+			txt, err := r.readElementText("committees", "legislatura")
 			if err != nil {
 				return parsedCommittees{}, err
 			}
-			if out.LegislatureXML == "" {
-				out.LegislatureXML = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := rootScalars.set("legislatura", val, "committees"); err != nil {
+				return parsedCommittees{}, err
 			}
+			out.LegislatureXML = val
 		case se.Name.Space == "" && se.Name.Local == "comision":
 			totalSeen++
 			if totalSeen > maxXMLRecords {
@@ -819,13 +1334,16 @@ func ParseCommitteesXML(ctx context.Context, data []byte) (parsedCommittees, err
 			}
 			out.Committees = append(out.Committees, c)
 		default:
-			if err := r.skipElement("committees"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "committees", "comision", unknownRoot); err != nil {
 				return parsedCommittees{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("committees"); err != nil {
 		return parsedCommittees{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedCommittees{}, &UpstreamError{Message: "malformed committees XML: root contained unexpected child elements and no <comision> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <comision> element(s)", skippedEmpty))
@@ -838,14 +1356,22 @@ func ParseCommitteesXML(ctx context.Context, data []byte) (parsedCommittees, err
 }
 
 func parseComisionElement(r *xmlReader) (Committee, bool, error) {
-	var c Committee
+	var (
+		c             Committee
+		fields        scalarTracker
+		knownClass    string
+		fallbackClass string
+	)
 	cDepth := r.depth
 	for r.depth >= cDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return Committee{}, false, wrapXMLReadErr(err, "committees")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "committees")
+		if err != nil {
+			return Committee{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -855,42 +1381,63 @@ func parseComisionElement(r *xmlReader) (Committee, bool, error) {
 			}
 			continue
 		}
-		txt, err := r.readElementText("committees")
+		if isErrorElementName(se.Name.Local) {
+			return Committee{}, false, &UpstreamError{Message: fmt.Sprintf("upstream committees XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("committees", se.Name.Local)
 		if err != nil {
 			return Committee{}, false, err
 		}
 		switch se.Name.Local {
 		case "codigo":
-			if c.Code == "" {
-				c.Code = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("codigo", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			c.Code = val
 		case "nombre":
-			if c.Name == "" {
-				c.Name = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombre", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			c.Name = val
 		case "nombreBreve":
-			if c.ShortName == "" {
-				c.ShortName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombreBreve", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			c.ShortName = val
 		case "codigoPadre":
-			if c.ParentCode == "" {
-				c.ParentCode = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("codigoPadre", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			c.ParentCode = val
 		case "claseCod", "claseCodigo":
-			if c.ClassCode == "" {
-				c.ClassCode = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("claseCod", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			c.ClassCode = val
 		case "clase", "claseComision", "claseLiteral", "claseNombre":
-			if c.Class == "" {
-				c.Class = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("clase", val, "committees"); err != nil {
+				return Committee{}, false, err
 			}
+			knownClass = val
 		default:
-			if strings.HasPrefix(se.Name.Local, "clase") && c.Class == "" {
-				c.Class = cleanSingleLine(txt)
+			// Unknown clase* fallback only applies if no recognized class tag is present (L10).
+			if strings.HasPrefix(se.Name.Local, "clase") && fallbackClass == "" {
+				fallbackClass = cleanSingleLine(txt)
 			}
 		}
 	}
-	if c.Code == "" && c.Name == "" && c.ShortName == "" {
+	if knownClass != "" {
+		c.Class = knownClass
+	} else {
+		c.Class = fallbackClass
+	}
+	if c.Code == "" && c.Name == "" && c.ShortName == "" && c.ParentCode == "" && c.ClassCode == "" && c.Class == "" {
 		return Committee{}, true, nil
 	}
 	return c, false, nil
@@ -899,16 +1446,20 @@ func parseComisionElement(r *xmlReader) (Committee, bool, error) {
 // --- 4. tipoFich=9: Legislative Initiatives (<listaIniciativasLegislativas>) ---
 
 type parsedInitiatives struct {
-	Initiatives []Initiative
-	Warnings    []string
+	LegislatureXML string
+	Initiatives    []Initiative
+	Warnings       []string
 }
 
 // ParseInitiativesXML parses tipoFich=9 (<listaIniciativasLegislativas>) in a single streaming pass through EOF.
 func ParseInitiativesXML(ctx context.Context, data []byte) (parsedInitiatives, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedInitiatives{}, &UpstreamError{Message: "empty initiatives XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedInitiatives{}, err
+	}
 	root, err := r.readRootStart("initiatives")
 	if err != nil {
 		return parsedInitiatives{}, err
@@ -922,7 +1473,12 @@ func ParseInitiativesXML(ctx context.Context, data []byte) (parsedInitiatives, e
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
+		rootScalars  scalarTracker
 	)
+	if attr, ok := getAttr(root.Attr, "legislatura"); ok {
+		out.LegislatureXML = cleanSingleLine(attr)
+	}
 
 	rootDepth := r.depth
 	for r.depth >= rootDepth {
@@ -930,11 +1486,25 @@ func ParseInitiativesXML(ctx context.Context, data []byte) (parsedInitiatives, e
 		if err != nil {
 			return parsedInitiatives{}, wrapXMLReadErr(err, "initiatives")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "initiatives")
+		if err != nil {
+			return parsedInitiatives{}, err
+		}
 		if !ok {
 			continue
 		}
-		if se.Name.Space == "" && se.Name.Local == "iniciativa" {
+		switch {
+		case se.Name.Space == "" && se.Name.Local == "legislatura":
+			txt, err := r.readElementText("initiatives", "legislatura")
+			if err != nil {
+				return parsedInitiatives{}, err
+			}
+			val := cleanSingleLine(txt)
+			if err := rootScalars.set("legislatura", val, "initiatives"); err != nil {
+				return parsedInitiatives{}, err
+			}
+			out.LegislatureXML = val
+		case se.Name.Space == "" && se.Name.Local == "iniciativa":
 			totalSeen++
 			if totalSeen > maxXMLRecords {
 				return parsedInitiatives{}, &UpstreamError{Message: fmt.Sprintf("initiatives XML exceeded %d-record safety limit", maxXMLRecords)}
@@ -948,14 +1518,17 @@ func ParseInitiativesXML(ctx context.Context, data []byte) (parsedInitiatives, e
 				continue
 			}
 			out.Initiatives = append(out.Initiatives, item)
-		} else {
-			if err := r.skipElement("initiatives"); err != nil {
+		default:
+			if err := r.handleUnknownContainerChild(se, "initiatives", "iniciativa", unknownRoot); err != nil {
 				return parsedInitiatives{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("initiatives"); err != nil {
 		return parsedInitiatives{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedInitiatives{}, &UpstreamError{Message: "malformed initiatives XML: root contained unexpected child elements and no <iniciativa> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <iniciativa> element(s)", skippedEmpty))
@@ -968,15 +1541,24 @@ func ParseInitiativesXML(ctx context.Context, data []byte) (parsedInitiatives, e
 }
 
 func parseIniciativaElement(r *xmlReader, warns *warningCollector) (Initiative, bool, error) {
-	var item Initiative
-	voteSeen := make(map[string]struct{})
+	var (
+		item          Initiative
+		fields        scalarTracker
+		voteSeen      = make(map[string]struct{})
+		rawFiles      int
+		rawAmendments int
+		rawVotes      int
+	)
 	initDepth := r.depth
 	for r.depth >= initDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return Initiative{}, false, wrapXMLReadErr(err, "initiatives")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "initiatives")
+		if err != nil {
+			return Initiative{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -986,79 +1568,75 @@ func parseIniciativaElement(r *xmlReader, warns *warningCollector) (Initiative, 
 			}
 			continue
 		}
+		if isErrorElementName(se.Name.Local) {
+			return Initiative{}, false, &UpstreamError{Message: fmt.Sprintf("upstream initiatives XML returned an error element (<%s>)", se.Name.Local)}
+		}
 		switch se.Name.Local {
 		case "tipoExpediente":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "tipoExpediente")
 			if err != nil {
 				return Initiative{}, false, err
 			}
-			if item.ExpedientType == "" {
-				item.ExpedientType = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("tipoExpediente", val, "initiatives"); err != nil {
+				return Initiative{}, false, err
 			}
+			item.ExpedientType = val
 		case "numeroExpediente":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "numeroExpediente")
 			if err != nil {
 				return Initiative{}, false, err
 			}
-			if item.ExpedientNumber == "" {
-				item.ExpedientNumber = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("numeroExpediente", val, "initiatives"); err != nil {
+				return Initiative{}, false, err
 			}
+			item.ExpedientNumber = val
 		case "titulo":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "titulo")
 			if err != nil {
 				return Initiative{}, false, err
 			}
-			if item.Title == "" {
-				item.Title = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("titulo", val, "initiatives"); err != nil {
+				return Initiative{}, false, err
 			}
+			item.Title = val
 		case "urlPagina":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "urlPagina")
 			if err != nil {
 				return Initiative{}, false, err
 			}
-			if item.PageURL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("urlPagina", rawTrim, "initiatives"); err != nil {
+				return Initiative{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					item.PageURL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <urlPagina>")
 				}
 			}
 		case "fichero":
-			if len(item.Files) >= maxSubItems {
+			rawFiles++
+			if rawFiles > maxSubItems {
 				return Initiative{}, false, &UpstreamError{Message: fmt.Sprintf("initiative file list exceeded %d-item safety limit", maxSubItems)}
 			}
 			f, err := parseInitiativeFile(r, warns)
 			if err != nil {
 				return Initiative{}, false, err
 			}
-			if f.URL != "" || f.Format != "" || f.Description != "" {
+			if f.URL != "" || f.Format != "" || f.Description != "" || f.Size != "" {
 				item.Files = append(item.Files, f)
 			}
 		case "listaEnmiendas":
-			amends, err := parseInitiativeAmendments(r, warns)
-			if err != nil {
+			if err := parseInitiativeAmendments(r, warns, &rawAmendments, &item.Amendments); err != nil {
 				return Initiative{}, false, err
-			}
-			for _, a := range amends {
-				if len(item.Amendments) >= maxSubItems {
-					return Initiative{}, false, &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
-				}
-				item.Amendments = append(item.Amendments, a)
 			}
 		case "votaciones":
-			urls, err := parseInitiativeVoteURLs(r, warns)
-			if err != nil {
+			if err := parseInitiativeVoteURLs(r, warns, &rawVotes, voteSeen, &item.VoteFileURLs); err != nil {
 				return Initiative{}, false, err
-			}
-			for _, u := range urls {
-				if _, exists := voteSeen[u]; exists {
-					continue
-				}
-				if len(item.VoteFileURLs) >= maxSubItems {
-					return Initiative{}, false, &UpstreamError{Message: fmt.Sprintf("initiative vote file list exceeded %d-item safety limit", maxSubItems)}
-				}
-				voteSeen[u] = struct{}{}
-				item.VoteFileURLs = append(item.VoteFileURLs, u)
 			}
 		default:
 			if err := r.skipElement("initiatives"); err != nil {
@@ -1066,21 +1644,28 @@ func parseIniciativaElement(r *xmlReader, warns *warningCollector) (Initiative, 
 			}
 		}
 	}
-	if item.ExpedientType == "" && item.ExpedientNumber == "" && item.Title == "" {
+	if item.ExpedientType == "" && item.ExpedientNumber == "" && item.Title == "" &&
+		item.PageURL == "" && len(item.Files) == 0 && len(item.Amendments) == 0 && len(item.VoteFileURLs) == 0 {
 		return Initiative{}, true, nil
 	}
 	return item, false, nil
 }
 
 func parseInitiativeFile(r *xmlReader, warns *warningCollector) (InitiativeFile, error) {
-	var f InitiativeFile
+	var (
+		f      InitiativeFile
+		fields scalarTracker
+	)
 	fDepth := r.depth
 	for r.depth >= fDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return InitiativeFile{}, wrapXMLReadErr(err, "initiatives")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "initiatives")
+		if err != nil {
+			return InitiativeFile{}, err
+		}
 		if !ok {
 			continue
 		}
@@ -1090,145 +1675,209 @@ func parseInitiativeFile(r *xmlReader, warns *warningCollector) (InitiativeFile,
 			}
 			continue
 		}
-		txt, err := r.readElementText("initiatives")
+		if isErrorElementName(se.Name.Local) {
+			return InitiativeFile{}, &UpstreamError{Message: fmt.Sprintf("upstream initiatives XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("initiatives", se.Name.Local)
 		if err != nil {
 			return InitiativeFile{}, err
 		}
 		switch se.Name.Local {
 		case "fichUrl":
-			if f.URL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("fichUrl", rawTrim, "initiatives"); err != nil {
+				return InitiativeFile{}, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					f.URL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <fichUrl>")
 				}
 			}
 		case "fichFormato":
-			if f.Format == "" {
-				f.Format = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("fichFormato", val, "initiatives"); err != nil {
+				return InitiativeFile{}, err
 			}
+			f.Format = val
 		case "fichDescripcion", "fichTitulo":
-			if f.Description == "" {
-				f.Description = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("fichDescripcion", val, "initiatives"); err != nil {
+				return InitiativeFile{}, err
 			}
+			f.Description = val
 		case "fichTamano":
-			if f.Size == "" {
-				f.Size = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("fichTamano", val, "initiatives"); err != nil {
+				return InitiativeFile{}, err
 			}
+			f.Size = val
 		}
 	}
 	return f, nil
 }
 
-func parseInitiativeAmendments(r *xmlReader, warns *warningCollector) ([]InitiativeAmendment, error) {
-	var (
-		out     []InitiativeAmendment
-		current InitiativeAmendment
-	)
-	flushCurrent := func() {
+func parseInitiativeAmendments(r *xmlReader, warns *warningCollector, rawCount *int, out *[]InitiativeAmendment) error {
+	var current InitiativeAmendment
+	flushCurrent := func() error {
 		if current.Title != "" || current.URL != "" {
-			out = append(out, current)
+			*rawCount++
+			if *rawCount > maxSubItems {
+				return &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
+			}
+			*out = append(*out, current)
 			current = InitiativeAmendment{}
 		}
+		return nil
 	}
 	listDepth := r.depth
 	for r.depth >= listDepth {
 		tok, err := r.nextToken()
 		if err != nil {
-			return nil, wrapXMLReadErr(err, "initiatives")
+			return wrapXMLReadErr(err, "initiatives")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "initiatives")
+		if err != nil {
+			return err
+		}
 		if !ok {
 			continue
 		}
 		if se.Name.Space != "" {
 			if err := r.skipElement("initiatives"); err != nil {
-				return nil, err
+				return err
 			}
 			continue
 		}
+		if isErrorElementName(se.Name.Local) {
+			return &UpstreamError{Message: fmt.Sprintf("upstream initiatives XML returned an error element (<%s>)", se.Name.Local)}
+		}
 		switch se.Name.Local {
 		case "tituloListaEnm":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "tituloListaEnm")
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if current.Title != "" {
-				flushCurrent()
+				if err := flushCurrent(); err != nil {
+					return err
+				}
 			}
-			current.Title = cleanSingleLine(txt)
+			cleaned := cleanSingleLine(txt)
+			if cleaned == "" && current.URL == "" {
+				*rawCount++
+				if *rawCount > maxSubItems {
+					return &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
+				}
+			}
+			current.Title = cleaned
 		case "urlListaEnm":
-			txt, err := r.readElementText("initiatives")
+			txt, err := r.readElementText("initiatives", "urlListaEnm")
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if current.URL != "" {
-				flushCurrent()
+				if err := flushCurrent(); err != nil {
+					return err
+				}
 			}
-			if strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					current.URL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <urlListaEnm>")
+					if current.Title == "" {
+						*rawCount++
+						if *rawCount > maxSubItems {
+							return &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
+						}
+					}
+				}
+			} else if current.Title == "" {
+				*rawCount++
+				if *rawCount > maxSubItems {
+					return &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
 				}
 			}
 		default:
-			// Support nested wrapper items (e.g. <enmienda> containing <tituloListaEnm>/<urlListaEnm>).
-			sub, err := parseInitiativeAmendments(r, warns)
-			if err != nil {
-				return nil, err
+			before := *rawCount
+			if err := parseInitiativeAmendments(r, warns, rawCount, out); err != nil {
+				return err
 			}
-			out = append(out, sub...)
+			if *rawCount == before {
+				*rawCount++
+				if *rawCount > maxSubItems {
+					return &UpstreamError{Message: fmt.Sprintf("initiative amendment list exceeded %d-item safety limit", maxSubItems)}
+				}
+			}
 		}
 	}
-	flushCurrent()
-	return out, nil
+	return flushCurrent()
 }
 
-func parseInitiativeVoteURLs(r *xmlReader, warns *warningCollector) ([]string, error) {
-	var out []string
+func parseInitiativeVoteURLs(r *xmlReader, warns *warningCollector, rawCount *int, seen map[string]struct{}, out *[]string) error {
 	vDepth := r.depth
 	for r.depth >= vDepth {
 		tok, err := r.nextToken()
 		if err != nil {
-			return nil, wrapXMLReadErr(err, "initiatives")
+			return wrapXMLReadErr(err, "initiatives")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "initiatives")
+		if err != nil {
+			return err
+		}
 		if !ok {
 			continue
 		}
 		if se.Name.Space != "" {
 			if err := r.skipElement("initiatives"); err != nil {
-				return nil, err
+				return err
 			}
 			continue
 		}
+		if isErrorElementName(se.Name.Local) {
+			return &UpstreamError{Message: fmt.Sprintf("upstream initiatives XML returned an error element (<%s>)", se.Name.Local)}
+		}
 		switch se.Name.Local {
 		case "fichUrlVotaciones":
-			txt, err := r.readElementText("initiatives")
+			*rawCount++
+			if *rawCount > maxSubItems {
+				return &UpstreamError{Message: fmt.Sprintf("initiative vote file list exceeded %d-item safety limit", maxSubItems)}
+			}
+			txt, err := r.readElementText("initiatives", "fichUrlVotaciones")
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if strings.TrimSpace(txt) != "" {
 				if u, ok := normalizeSenadoURL(txt); ok {
-					out = append(out, u)
+					if _, exists := seen[u]; !exists {
+						seen[u] = struct{}{}
+						*out = append(*out, u)
+					}
 				} else {
 					warns.add("omitted invalid or unsafe URL in <fichUrlVotaciones>")
 				}
 			}
 		case "fichGenVotaciones":
-			sub, err := parseInitiativeVoteURLs(r, warns)
-			if err != nil {
-				return nil, err
+			before := *rawCount
+			if err := parseInitiativeVoteURLs(r, warns, rawCount, seen, out); err != nil {
+				return err
 			}
-			out = append(out, sub...)
+			if *rawCount == before {
+				*rawCount++
+				if *rawCount > maxSubItems {
+					return &UpstreamError{Message: fmt.Sprintf("initiative vote file list exceeded %d-item safety limit", maxSubItems)}
+				}
+			}
 		default:
 			if err := r.skipElement("initiatives"); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // --- 5. tipoFich=10: Historical Senators since 1977 (<senadores1977>) ---
@@ -1241,10 +1890,13 @@ type parsedSenators struct {
 // ParseSenatorsXML parses tipoFich=10 (<senadores1977>) in a single streaming pass through EOF.
 // Preserves all fields verbatim including upstream records where grupoCod/grupoSiglas are shifted.
 func ParseSenatorsXML(ctx context.Context, data []byte) (parsedSenators, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedSenators{}, &UpstreamError{Message: "empty senators XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedSenators{}, err
+	}
 	root, err := r.readRootStart("senators")
 	if err != nil {
 		return parsedSenators{}, err
@@ -1258,6 +1910,7 @@ func ParseSenatorsXML(ctx context.Context, data []byte) (parsedSenators, error) 
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
 	)
 
 	rootDepth := r.depth
@@ -1266,7 +1919,10 @@ func ParseSenatorsXML(ctx context.Context, data []byte) (parsedSenators, error) 
 		if err != nil {
 			return parsedSenators{}, wrapXMLReadErr(err, "senators")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "senators")
+		if err != nil {
+			return parsedSenators{}, err
+		}
 		if !ok {
 			continue
 		}
@@ -1285,13 +1941,16 @@ func ParseSenatorsXML(ctx context.Context, data []byte) (parsedSenators, error) 
 			}
 			out.Senators = append(out.Senators, s)
 		} else {
-			if err := r.skipElement("senators"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "senators", "senador", unknownRoot); err != nil {
 				return parsedSenators{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("senators"); err != nil {
 		return parsedSenators{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedSenators{}, &UpstreamError{Message: "malformed senators XML: root contained unexpected child elements and no <senador> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <senador> element(s)", skippedEmpty))
@@ -1303,15 +1962,36 @@ func ParseSenatorsXML(ctx context.Context, data []byte) (parsedSenators, error) 
 	return out, nil
 }
 
+func detectShiftedSenatorGroup(s Senator) bool {
+	if isDigitsOnly(s.GroupAcronym) {
+		return true
+	}
+	if s.GroupCode != "" && !isDigitsOnly(s.GroupCode) {
+		if s.OriginPlace != "" && strings.EqualFold(s.GroupCode, s.OriginPlace) {
+			return true
+		}
+		if strings.Contains(s.GroupCode, ":") || strings.Contains(s.GroupCode, " ") {
+			return true
+		}
+	}
+	return false
+}
+
 func parseSenadorElement(r *xmlReader) (Senator, bool, error) {
-	var s Senator
+	var (
+		s      Senator
+		fields scalarTracker
+	)
 	sDepth := r.depth
 	for r.depth >= sDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return Senator{}, false, wrapXMLReadErr(err, "senators")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "senators")
+		if err != nil {
+			return Senator{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -1321,60 +2001,109 @@ func parseSenadorElement(r *xmlReader) (Senator, bool, error) {
 			}
 			continue
 		}
-		txt, err := r.readElementText("senators")
+		if isErrorElementName(se.Name.Local) {
+			return Senator{}, false, &UpstreamError{Message: fmt.Sprintf("upstream senators XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("senators", se.Name.Local)
 		if err != nil {
 			return Senator{}, false, err
 		}
 		switch se.Name.Local {
 		case "nombre":
-			if s.FirstName == "" {
-				s.FirstName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombre", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.FirstName = val
 		case "apellidos":
-			if s.LastName == "" {
-				s.LastName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("apellidos", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.LastName = val
 		case "legislatura":
-			if s.Legislature == "" {
-				s.Legislature = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("legislatura", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.Legislature = val
 		case "ultCredencial":
-			if s.LastCredential == "" {
-				s.LastCredential = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("ultCredencial", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.LastCredential = val
 		case "procedTipo":
-			if s.OriginType == "" {
-				s.OriginType = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("procedTipo", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.OriginType = val
 		case "procedLiteral":
-			if s.OriginLabel == "" {
-				s.OriginLabel = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("procedLiteral", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.OriginLabel = val
 		case "procedLugar":
-			if s.OriginPlace == "" {
-				s.OriginPlace = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("procedLugar", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.OriginPlace = val
 		case "grupoCod":
 			// Preserve verbatim even when non-numeric (known upstream column-shift quirk).
-			if s.GroupCode == "" {
-				s.GroupCode = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("grupoCod", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.GroupCode = val
 		case "grupoSiglas":
-			if s.GroupAcronym == "" {
-				s.GroupAcronym = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("grupoSiglas", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.GroupAcronym = val
 		case "grupoNombre":
-			if s.GroupName == "" {
-				s.GroupName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("grupoNombre", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
-		case "partido", "partidoNombre", "partidoSiglas":
-			if s.Party == "" {
-				s.Party = cleanSingleLine(txt)
+			s.GroupName = val
+		case "partido":
+			val := cleanSingleLine(txt)
+			if err := fields.set("partido", val, "senators"); err != nil {
+				return Senator{}, false, err
 			}
+			s.Party = val
+		case "partidoNombre":
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoNombre", val, "senators"); err != nil {
+				return Senator{}, false, err
+			}
+			s.PartyName = val
+		case "partidoSiglas":
+			val := cleanSingleLine(txt)
+			if err := fields.set("partidoSiglas", val, "senators"); err != nil {
+				return Senator{}, false, err
+			}
+			s.PartyAcronym = val
 		}
 	}
 	s.FullName = buildFullName(s.FirstName, s.LastName)
-	if s.FullName == "" && s.Legislature == "" && s.GroupName == "" {
+	if s.Party == "" {
+		if s.PartyName != "" {
+			s.Party = s.PartyName
+		} else if s.PartyAcronym != "" {
+			s.Party = s.PartyAcronym
+		}
+	}
+	s.GroupColumnsShifted = detectShiftedSenatorGroup(s)
+
+	if s.FullName == "" && s.Legislature == "" && s.LastCredential == "" &&
+		s.OriginType == "" && s.OriginLabel == "" && s.OriginPlace == "" &&
+		s.GroupCode == "" && s.GroupAcronym == "" && s.GroupName == "" &&
+		s.Party == "" && s.PartyName == "" && s.PartyAcronym == "" {
 		return Senator{}, true, nil
 	}
 	return s, false, nil
@@ -1389,10 +2118,13 @@ type parsedSessions struct {
 
 // ParseSessionsXML parses tipoFich=14 (<listaSesionesPlenarias>) in a single streaming pass through EOF.
 func ParseSessionsXML(ctx context.Context, data []byte) (parsedSessions, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedSessions{}, &UpstreamError{Message: "empty sessions XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedSessions{}, err
+	}
 	root, err := r.readRootStart("sessions")
 	if err != nil {
 		return parsedSessions{}, err
@@ -1406,6 +2138,7 @@ func ParseSessionsXML(ctx context.Context, data []byte) (parsedSessions, error) 
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
 	)
 
 	rootDepth := r.depth
@@ -1414,7 +2147,10 @@ func ParseSessionsXML(ctx context.Context, data []byte) (parsedSessions, error) 
 		if err != nil {
 			return parsedSessions{}, wrapXMLReadErr(err, "sessions")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "sessions")
+		if err != nil {
+			return parsedSessions{}, err
+		}
 		if !ok {
 			continue
 		}
@@ -1433,13 +2169,16 @@ func ParseSessionsXML(ctx context.Context, data []byte) (parsedSessions, error) 
 			}
 			out.Sessions = append(out.Sessions, s)
 		} else {
-			if err := r.skipElement("sessions"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "sessions", "sesionPlenaria", unknownRoot); err != nil {
 				return parsedSessions{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("sessions"); err != nil {
 		return parsedSessions{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedSessions{}, &UpstreamError{Message: "malformed sessions XML: root contained unexpected child elements and no <sesionPlenaria> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <sesionPlenaria> element(s)", skippedEmpty))
@@ -1452,14 +2191,20 @@ func ParseSessionsXML(ctx context.Context, data []byte) (parsedSessions, error) 
 }
 
 func parseSesionElement(r *xmlReader, warns *warningCollector) (PlenarySession, bool, error) {
-	var s PlenarySession
+	var (
+		s      PlenarySession
+		fields scalarTracker
+	)
 	sDepth := r.depth
 	for r.depth >= sDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return PlenarySession{}, false, wrapXMLReadErr(err, "sessions")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "sessions")
+		if err != nil {
+			return PlenarySession{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -1469,64 +2214,93 @@ func parseSesionElement(r *xmlReader, warns *warningCollector) (PlenarySession, 
 			}
 			continue
 		}
-		txt, err := r.readElementText("sessions")
+		if isErrorElementName(se.Name.Local) {
+			return PlenarySession{}, false, &UpstreamError{Message: fmt.Sprintf("upstream sessions XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("sessions", se.Name.Local)
 		if err != nil {
 			return PlenarySession{}, false, err
 		}
 		switch se.Name.Local {
 		case "sesionLegislatura":
-			if s.Legislature == "" {
-				s.Legislature = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("sesionLegislatura", val, "sessions"); err != nil {
+				return PlenarySession{}, false, err
 			}
+			s.Legislature = val
 		case "sesionNumero":
-			if s.SessionNumber == nil {
-				v, w := parseOptionalNonNegInt(txt, "sesionNumero")
-				s.SessionNumber = v
-				warns.add(w)
+			val := cleanSingleLine(txt)
+			if err := fields.set("sesionNumero", val, "sessions"); err != nil {
+				return PlenarySession{}, false, err
 			}
+			v, w := parseOptionalNonNegInt(txt, "sesionNumero")
+			s.SessionNumber = v
+			warns.add(w)
 		case "sesionFechaInicio":
-			if s.StartDate == "" {
-				norm, ok := normalizeSpanishDate(txt)
-				s.StartDate = norm
-				if !ok {
-					warns.add("preserved unparsed date in <sesionFechaInicio>")
-				}
+			norm, iso, valid := normalizeSpanishDate(txt)
+			if err := fields.set("sesionFechaInicio", norm, "sessions"); err != nil {
+				return PlenarySession{}, false, err
+			}
+			s.StartDate = norm
+			s.parsedISODate = iso
+			if !valid {
+				warns.add("preserved unparsed date in <sesionFechaInicio>")
 			}
 		case "sesionHoraInicio":
-			if s.StartTime == "" {
-				s.StartTime = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("sesionHoraInicio", val, "sessions"); err != nil {
+				return PlenarySession{}, false, err
 			}
+			s.StartTime = val
 		case "sesionTitulo":
-			if s.Title == "" {
-				s.Title = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("sesionTitulo", val, "sessions"); err != nil {
+				return PlenarySession{}, false, err
 			}
+			s.Title = val
 		case "urlPagina":
-			if s.PageURL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("urlPagina", rawTrim, "sessions"); err != nil {
+				return PlenarySession{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					s.PageURL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <urlPagina>")
 				}
 			}
 		case "urlPaginaVotaciones":
-			if s.VotesPageURL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("urlPaginaVotaciones", rawTrim, "sessions"); err != nil {
+				return PlenarySession{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					s.VotesPageURL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <urlPaginaVotaciones>")
 				}
 			}
 		case "fichUrlVotaciones":
-			if s.VotesFileURL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("fichUrlVotaciones", rawTrim, "sessions"); err != nil {
+				return PlenarySession{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					s.VotesFileURL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <fichUrlVotaciones>")
 				}
 			}
 		case "fichUrlDetalleSesion":
-			if s.DetailFileURL == "" && strings.TrimSpace(txt) != "" {
-				if u, ok := normalizeSenadoURL(txt); ok {
+			rawTrim := strings.TrimSpace(txt)
+			if err := fields.set("fichUrlDetalleSesion", rawTrim, "sessions"); err != nil {
+				return PlenarySession{}, false, err
+			}
+			if rawTrim != "" {
+				if u, ok := normalizeSenadoURL(rawTrim); ok {
 					s.DetailFileURL = u
 				} else {
 					warns.add("omitted invalid or unsafe URL in <fichUrlDetalleSesion>")
@@ -1534,7 +2308,8 @@ func parseSesionElement(r *xmlReader, warns *warningCollector) (PlenarySession, 
 			}
 		}
 	}
-	if s.Title == "" && s.SessionNumber == nil && s.StartDate == "" {
+	if s.Title == "" && s.SessionNumber == nil && s.StartDate == "" && s.StartTime == "" &&
+		s.Legislature == "" && s.PageURL == "" && s.VotesPageURL == "" && s.VotesFileURL == "" && s.DetailFileURL == "" {
 		return PlenarySession{}, true, nil
 	}
 	return s, false, nil
@@ -1550,10 +2325,13 @@ type parsedAgenda struct {
 
 // ParseAgendaXML parses tipoFich=19 (<agendas>) in a single streaming pass through EOF.
 func ParseAgendaXML(ctx context.Context, data []byte) (parsedAgenda, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedAgenda{}, &UpstreamError{Message: "empty agenda XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedAgenda{}, err
+	}
 	root, err := r.readRootStart("agenda")
 	if err != nil {
 		return parsedAgenda{}, err
@@ -1567,10 +2345,11 @@ func ParseAgendaXML(ctx context.Context, data []byte) (parsedAgenda, error) {
 		warns        warningCollector
 		totalSeen    int
 		skippedEmpty int
+		unknownRoot  = map[string]int{}
 	)
 
 	if attr, ok := getAttr(root.Attr, "fecha_informe"); ok {
-		norm, valid := normalizeSpanishDate(attr)
+		norm, _, valid := normalizeSpanishDate(attr)
 		out.ReportDate = norm
 		if !valid {
 			warns.add("preserved unparsed date in fecha_informe attribute")
@@ -1583,7 +2362,10 @@ func ParseAgendaXML(ctx context.Context, data []byte) (parsedAgenda, error) {
 		if err != nil {
 			return parsedAgenda{}, wrapXMLReadErr(err, "agenda")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "agenda")
+		if err != nil {
+			return parsedAgenda{}, err
+		}
 		if !ok {
 			continue
 		}
@@ -1602,13 +2384,16 @@ func ParseAgendaXML(ctx context.Context, data []byte) (parsedAgenda, error) {
 			}
 			out.Entries = append(out.Entries, entry)
 		} else {
-			if err := r.skipElement("agenda"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "agenda", "agenda", unknownRoot); err != nil {
 				return parsedAgenda{}, err
 			}
 		}
 	}
 	if err := r.verifyTrailingEOF("agenda"); err != nil {
 		return parsedAgenda{}, err
+	}
+	if totalSeen == 0 && len(unknownRoot) > 0 {
+		return parsedAgenda{}, &UpstreamError{Message: "malformed agenda XML: root contained unexpected child elements and no <agenda> records"}
 	}
 	if skippedEmpty > 0 {
 		warns.add(fmt.Sprintf("skipped %d empty <agenda> element(s)", skippedEmpty))
@@ -1621,14 +2406,20 @@ func ParseAgendaXML(ctx context.Context, data []byte) (parsedAgenda, error) {
 }
 
 func parseAgendaElement(r *xmlReader, warns *warningCollector) (AgendaEntry, bool, error) {
-	var e AgendaEntry
+	var (
+		e      AgendaEntry
+		fields scalarTracker
+	)
 	eDepth := r.depth
 	for r.depth >= eDepth {
 		tok, err := r.nextToken()
 		if err != nil {
 			return AgendaEntry{}, false, wrapXMLReadErr(err, "agenda")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "agenda")
+		if err != nil {
+			return AgendaEntry{}, false, err
+		}
 		if !ok {
 			continue
 		}
@@ -1638,47 +2429,64 @@ func parseAgendaElement(r *xmlReader, warns *warningCollector) (AgendaEntry, boo
 			}
 			continue
 		}
-		txt, err := r.readElementText("agenda")
+		if isErrorElementName(se.Name.Local) {
+			return AgendaEntry{}, false, &UpstreamError{Message: fmt.Sprintf("upstream agenda XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("agenda", se.Name.Local)
 		if err != nil {
 			return AgendaEntry{}, false, err
 		}
 		switch se.Name.Local {
 		case "apellidos":
-			if e.LastName == "" {
-				e.LastName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("apellidos", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.LastName = val
 		case "nombre":
-			if e.FirstName == "" {
-				e.FirstName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombre", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.FirstName = val
 		case "actividad":
-			if e.Activity == "" {
-				e.Activity = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("actividad", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.Activity = val
 		case "fecha_pub":
-			if e.Date == "" {
-				norm, ok := normalizeSpanishDate(txt)
-				e.Date = norm
-				if !ok {
-					warns.add("preserved unparsed date in <fecha_pub>")
-				}
+			norm, iso, valid := normalizeSpanishDate(txt)
+			if err := fields.set("fecha_pub", norm, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
+			}
+			e.Date = norm
+			e.parsedISODate = iso
+			if !valid {
+				warns.add("preserved unparsed date in <fecha_pub>")
 			}
 		case "horaini":
-			if e.StartTime == "" {
-				e.StartTime = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("horaini", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.StartTime = val
 		case "horafin":
-			if e.EndTime == "" {
-				e.EndTime = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("horafin", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.EndTime = val
 		case "lugar":
-			if e.Location == "" {
-				e.Location = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("lugar", val, "agenda"); err != nil {
+				return AgendaEntry{}, false, err
 			}
+			e.Location = val
 		}
 	}
 	e.FullName = buildFullName(e.FirstName, e.LastName)
-	if e.FullName == "" && e.Activity == "" && e.Date == "" {
+	if e.FullName == "" && e.Activity == "" && e.Date == "" && e.StartTime == "" && e.EndTime == "" && e.Location == "" {
 		return AgendaEntry{}, true, nil
 	}
 	return e, false, nil
@@ -1687,18 +2495,24 @@ func parseAgendaElement(r *xmlReader, warns *warningCollector) (AgendaEntry, boo
 // --- 8. tipoFich=20: Current Hemiciclo (<hemiciclo>/<escaños>/<escaño>) ---
 
 type parsedHemiciclo struct {
-	Legislature string
-	ReportDate  string
-	Seats       []HemicicloSeat
-	Warnings    []string
+	Legislature     string
+	ReportDate      string
+	Seats           []HemicicloSeat
+	SourceRecords   int
+	SkippedEmpty    int
+	IncompleteCount int
+	Warnings        []string
 }
 
 // ParseHemicicloXML parses tipoFich=20 (<hemiciclo>/<escaños>/<escaño>) in a single streaming pass through EOF.
 func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(stripSingleUTF8BOM(data))) == 0 {
 		return parsedHemiciclo{}, &UpstreamError{Message: "empty hemiciclo XML response from Senado de España"}
 	}
-	r := newXMLReader(ctx, data)
+	r, err := newXMLReader(ctx, data)
+	if err != nil {
+		return parsedHemiciclo{}, err
+	}
 	root, err := r.readRootStart("hemiciclo")
 	if err != nil {
 		return parsedHemiciclo{}, err
@@ -1708,18 +2522,17 @@ func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error
 	}
 
 	var (
-		out          parsedHemiciclo
-		warns        warningCollector
-		wrapperCount int
-		totalSeen    int
-		skippedEmpty int
+		out         parsedHemiciclo
+		warns       warningCollector
+		wrapperCnt  int
+		unknownRoot = map[string]int{}
 	)
 
 	if attr, ok := getAttr(root.Attr, "legislatura"); ok {
 		out.Legislature = cleanSingleLine(attr)
 	}
 	if attr, ok := getAttr(root.Attr, "fecha_informe"); ok {
-		norm, valid := normalizeSpanishDate(attr)
+		norm, _, valid := normalizeSpanishDate(attr)
 		out.ReportDate = norm
 		if !valid {
 			warns.add("preserved unparsed date in fecha_informe attribute")
@@ -1732,13 +2545,16 @@ func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error
 		if err != nil {
 			return parsedHemiciclo{}, wrapXMLReadErr(err, "hemiciclo")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "hemiciclo")
+		if err != nil {
+			return parsedHemiciclo{}, err
+		}
 		if !ok {
 			continue
 		}
 		if se.Name.Space == "" && se.Name.Local == "escaños" {
-			wrapperCount++
-			if wrapperCount > 1 {
+			wrapperCnt++
+			if wrapperCnt > 1 {
 				return parsedHemiciclo{}, &UpstreamError{Message: "malformed hemiciclo XML: multiple <escaños> wrapper elements"}
 			}
 			wrapDepth := r.depth
@@ -1747,32 +2563,42 @@ func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error
 				if err != nil {
 					return parsedHemiciclo{}, wrapXMLReadErr(err, "hemiciclo")
 				}
-				ese, ok := etok.(xml.StartElement)
+				ese, ok, err := checkContainerToken(etok, "hemiciclo")
+				if err != nil {
+					return parsedHemiciclo{}, err
+				}
 				if !ok {
 					continue
 				}
 				if ese.Name.Space == "" && ese.Name.Local == "escaño" {
-					totalSeen++
-					if totalSeen > maxXMLRecords {
+					out.SourceRecords++
+					if out.SourceRecords > maxXMLRecords {
 						return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("hemiciclo XML exceeded %d-record safety limit", maxXMLRecords)}
 					}
-					seat, empty, err := parseEscanoElement(r, &warns)
+					seat, empty, incomplete, err := parseEscanoElement(r, &warns)
 					if err != nil {
 						return parsedHemiciclo{}, err
 					}
 					if empty {
-						skippedEmpty++
+						out.SkippedEmpty++
 						continue
+					}
+					if incomplete {
+						out.IncompleteCount++
 					}
 					out.Seats = append(out.Seats, seat)
 				} else {
-					if err := r.skipElement("hemiciclo"); err != nil {
-						return parsedHemiciclo{}, err
+					if ese.Name.Space != "" {
+						return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("malformed hemiciclo XML: unexpected namespaced element <%s> inside <escaños>", ese.Name.Local)}
 					}
+					if isErrorElementName(ese.Name.Local) {
+						return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("upstream hemiciclo XML returned an error element (<%s>)", ese.Name.Local)}
+					}
+					return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("malformed hemiciclo XML: unexpected element <%s> inside <escaños> (expected <escaño>)", ese.Name.Local)}
 				}
 			}
 		} else {
-			if err := r.skipElement("hemiciclo"); err != nil {
+			if err := r.handleUnknownContainerChild(se, "hemiciclo", "escaños", unknownRoot); err != nil {
 				return parsedHemiciclo{}, err
 			}
 		}
@@ -1780,11 +2606,32 @@ func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error
 	if err := r.verifyTrailingEOF("hemiciclo"); err != nil {
 		return parsedHemiciclo{}, err
 	}
-	if wrapperCount != 1 {
+	if wrapperCnt != 1 {
 		return parsedHemiciclo{}, &UpstreamError{Message: "malformed hemiciclo XML: missing <escaños> element"}
 	}
-	if skippedEmpty > 0 {
-		warns.add(fmt.Sprintf("skipped %d empty <escaño> element(s)", skippedEmpty))
+	if out.SourceRecords == 0 && len(unknownRoot) > 0 {
+		return parsedHemiciclo{}, &UpstreamError{Message: "malformed hemiciclo XML: root contained unexpected child elements and no <escaño> records"}
+	}
+	// Check internal legislature consistency (H04).
+	if out.Legislature != "" {
+		rootLeg, rootOK := ParseLegislatureNumber(out.Legislature)
+		if !rootOK {
+			return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("hemiciclo XML declared unrecognized root legislature %q", out.Legislature)}
+		}
+		for _, seat := range out.Seats {
+			if seat.Legislature != "" {
+				seatLeg, seatOK := ParseLegislatureNumber(seat.Legislature)
+				if !seatOK || seatLeg != rootLeg {
+					return parsedHemiciclo{}, &UpstreamError{Message: fmt.Sprintf("hemiciclo XML contained seat legislature %q contradicting root legislature %q", seat.Legislature, out.Legislature)}
+				}
+			}
+		}
+	}
+	if out.SkippedEmpty > 0 {
+		warns.add(fmt.Sprintf("skipped %d blank <escaño> element(s) with no populated fields", out.SkippedEmpty))
+	}
+	if out.IncompleteCount > 0 {
+		warns.add(fmt.Sprintf("retained %d partially populated <escaño> record(s) missing seat number, senator name, and party", out.IncompleteCount))
 	}
 	if out.Seats == nil {
 		out.Seats = []HemicicloSeat{}
@@ -1793,78 +2640,110 @@ func ParseHemicicloXML(ctx context.Context, data []byte) (parsedHemiciclo, error
 	return out, nil
 }
 
-func parseEscanoElement(r *xmlReader, warns *warningCollector) (HemicicloSeat, bool, error) {
-	var s HemicicloSeat
+func parseEscanoElement(r *xmlReader, warns *warningCollector) (HemicicloSeat, bool, bool, error) {
+	var (
+		s      HemicicloSeat
+		fields scalarTracker
+	)
 	sDepth := r.depth
 	for r.depth >= sDepth {
 		tok, err := r.nextToken()
 		if err != nil {
-			return HemicicloSeat{}, false, wrapXMLReadErr(err, "hemiciclo")
+			return HemicicloSeat{}, false, false, wrapXMLReadErr(err, "hemiciclo")
 		}
-		se, ok := tok.(xml.StartElement)
+		se, ok, err := checkContainerToken(tok, "hemiciclo")
+		if err != nil {
+			return HemicicloSeat{}, false, false, err
+		}
 		if !ok {
 			continue
 		}
 		if se.Name.Space != "" {
 			if err := r.skipElement("hemiciclo"); err != nil {
-				return HemicicloSeat{}, false, err
+				return HemicicloSeat{}, false, false, err
 			}
 			continue
 		}
-		txt, err := r.readElementText("hemiciclo")
+		if isErrorElementName(se.Name.Local) {
+			return HemicicloSeat{}, false, false, &UpstreamError{Message: fmt.Sprintf("upstream hemiciclo XML returned an error element (<%s>)", se.Name.Local)}
+		}
+		txt, err := r.readElementText("hemiciclo", se.Name.Local)
 		if err != nil {
-			return HemicicloSeat{}, false, err
+			return HemicicloSeat{}, false, false, err
 		}
 		switch se.Name.Local {
 		case "número":
-			if s.SeatNumber == "" {
-				s.SeatNumber = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("número", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.SeatNumber = val
 		case "nombre":
-			if s.FirstName == "" {
-				s.FirstName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("nombre", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.FirstName = val
 		case "apellidos":
-			if s.LastName == "" {
-				s.LastName = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("apellidos", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.LastName = val
 		case "partido_político":
-			if s.Party == "" {
-				s.Party = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("partido_político", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.Party = val
 		case "fecha_designación":
-			if s.AppointmentDate == "" {
-				norm, ok := normalizeSpanishDate(txt)
-				s.AppointmentDate = norm
-				if !ok {
-					warns.add("preserved unparsed date in <fecha_designación>")
-				}
+			norm, _, valid := normalizeSpanishDate(txt)
+			if err := fields.set("fecha_designación", norm, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
+			}
+			s.AppointmentDate = norm
+			if !valid {
+				warns.add("preserved unparsed date in <fecha_designación>")
 			}
 		case "sexo":
-			if s.Gender == "" {
-				s.Gender = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("sexo", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.Gender = val
 		case "legislatura":
-			if s.Legislature == "" {
-				s.Legislature = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("legislatura", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.Legislature = val
 		case "procedencia":
-			if s.Origin == "" {
-				s.Origin = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("procedencia", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.Origin = val
 		case "circunscripción":
-			if s.Constituency == "" {
-				s.Constituency = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("circunscripción", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.Constituency = val
 		case "comunidad_autónoma":
-			if s.AutonomousCommunity == "" {
-				s.AutonomousCommunity = cleanSingleLine(txt)
+			val := cleanSingleLine(txt)
+			if err := fields.set("comunidad_autónoma", val, "hemiciclo"); err != nil {
+				return HemicicloSeat{}, false, false, err
 			}
+			s.AutonomousCommunity = val
 		}
 	}
 	s.FullName = buildFullName(s.FirstName, s.LastName)
-	if s.FullName == "" && s.SeatNumber == "" && s.Party == "" {
-		return HemicicloSeat{}, true, nil
+	// Only treat as empty if ALL fields are blank; retain partially populated seats (H05).
+	if s.FullName == "" && s.SeatNumber == "" && s.Party == "" &&
+		s.AppointmentDate == "" && s.Gender == "" && s.Legislature == "" &&
+		s.Origin == "" && s.Constituency == "" && s.AutonomousCommunity == "" {
+		return HemicicloSeat{}, true, false, nil
 	}
-	return s, false, nil
+	incomplete := s.FullName == "" && s.SeatNumber == "" && s.Party == ""
+	return s, false, incomplete, nil
 }

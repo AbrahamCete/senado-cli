@@ -2,9 +2,13 @@ package senado
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,18 +20,19 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 25 * time.Second
-	defaultMinInterval    = 60 * time.Second // www.senado.es robots.txt Crawl-delay: 60
-	defaultRetryDelay     = 3 * time.Second
-	defaultCacheTTL       = 10 * time.Minute
-	defaultCacheMaxItems  = 16
-	defaultCacheMaxBytes  = 8 << 20 // 8 MiB cumulative cached XML budget
-	maxRetryAfterSecs     = 5
-	maxRetryAfterDelay    = time.Duration(maxRetryAfterSecs) * time.Second
-	maxRedirects          = 4
-	maxResponseBytes      = 16 << 20 // 16 MiB bounded body cap
-	hemicicloLowSeatLimit = 200
-	userAgent             = "senado-cli/0.1 (+https://github.com/AbrahamCete/senado-cli)"
+	defaultHTTPTimeout           = 90 * time.Second // Accommodates one 60s robots.txt crawl-delay cooldown/retry plus transfer
+	defaultResponseHeaderTimeout = 25 * time.Second // Per-attempt server response header timeout
+	defaultMinInterval           = 60 * time.Second // www.senado.es robots.txt Crawl-delay: 60
+	defaultRetryDelay            = 3 * time.Second
+	defaultCacheTTL              = 10 * time.Minute
+	defaultCacheMaxItems         = 16
+	defaultCacheMaxBytes         = 8 << 20 // 8 MiB cumulative cached XML budget
+	maxRetryAfterSecs            = 5
+	maxRetryAfterDelay           = time.Duration(maxRetryAfterSecs) * time.Second
+	maxRedirects                 = 4
+	maxResponseBytes             = 16 << 20 // 16 MiB bounded body cap
+	hemicicloLowSeatLimit        = 200
+	userAgent                    = "senado-cli/0.1 (+https://github.com/AbrahamCete/senado-cli)"
 )
 
 type nonRetryableError struct {
@@ -71,12 +76,13 @@ func WithRetryDelay(d time.Duration) ClientOption {
 	}
 }
 
-// WithMinInterval overrides the shared per-origin minimum interval between outbound HTTP attempts.
+// WithMinInterval overrides the per-origin minimum interval between outbound HTTP attempts.
 // Defaults to 60s per www.senado.es robots.txt Crawl-delay: 60. Set to 0 only in offline unit tests.
 func WithMinInterval(d time.Duration) ClientOption {
 	return func(c *Client) {
 		if d >= 0 {
 			c.minInterval = d
+			c.customMinInterval = true
 		}
 	}
 }
@@ -107,6 +113,7 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 	return func(c *Client) {
 		if fn != nil {
 			c.nowFunc = fn
+			c.customClock = true
 		}
 	}
 }
@@ -116,6 +123,7 @@ func WithSleepFunc(fn func(context.Context, time.Duration) error) ClientOption {
 	return func(c *Client) {
 		if fn != nil {
 			c.sleepFunc = fn
+			c.customSleep = true
 		}
 	}
 }
@@ -134,9 +142,11 @@ func defaultSleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// --- Process-Shared Per-Origin Gate & Pacing RoundTripper (H01, H02, M01) ---
+
 type originSlot struct {
-	turn        chan struct{}
-	lastAttempt time.Time
+	turn          chan struct{}
+	lastCompleted time.Time
 }
 
 type originPacer struct {
@@ -156,6 +166,10 @@ func newOriginPacer(minInterval time.Duration, nowFunc func() time.Time, sleepFu
 	}
 }
 
+// defaultSharedPacer enforces the default 60s Crawl-delay across all default-configured
+// clients in one process (M01), while clients with explicit test clocks/intervals stay isolated.
+var defaultSharedPacer = newOriginPacer(defaultMinInterval, time.Now, defaultSleepCtx)
+
 func (p *originPacer) slotFor(key string) *originSlot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -167,46 +181,108 @@ func (p *originPacer) slotFor(key string) *originSlot {
 	return s
 }
 
-func (p *originPacer) wait(ctx context.Context, originKey string, notBefore time.Time) error {
-	if p.minInterval <= 0 && notBefore.IsZero() {
-		return ctx.Err()
+// do serializes the physical HTTP exchange fn per canonical origin and bases the next
+// admission on actual exchange completion rather than pre-send reservation (H02).
+func (p *originPacer) do(ctx context.Context, originKey string, notBefore time.Time, fn func() (*http.Response, error)) (*http.Response, error) {
+	if p == nil || (p.minInterval <= 0 && notBefore.IsZero()) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return fn()
 	}
+
 	slot := p.slotFor(originKey)
 	select {
 	case slot.turn <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	defer func() { <-slot.turn }()
 
 	now := p.nowFunc()
 	var target time.Time
-	if !slot.lastAttempt.IsZero() && p.minInterval > 0 {
-		target = slot.lastAttempt.Add(p.minInterval)
+	if !slot.lastCompleted.IsZero() && p.minInterval > 0 {
+		target = slot.lastCompleted.Add(p.minInterval)
 	}
 	if !notBefore.IsZero() && notBefore.After(target) {
 		target = notBefore
 	}
 	if !target.IsZero() && now.Before(target) {
 		wait := target.Sub(now)
+		waitSecs := int(math.Ceil(wait.Seconds()))
+		if waitSecs < 1 {
+			waitSecs = 1
+		}
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= wait {
-			return fmt.Errorf("robots.txt crawl-delay wait (%ds) exceeds remaining request timeout: %w", int(wait.Seconds())+1, context.DeadlineExceeded)
+			return nil, &nonRetryableError{err: &CrawlDelayError{
+				WaitSeconds: waitSecs,
+				Message:     fmt.Sprintf("robots.txt crawl-delay wait (%ds) exceeds remaining request timeout", waitSecs),
+			}}
 		}
 		if err := p.sleepFunc(ctx, wait); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	slot.lastAttempt = p.nowFunc()
-	return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	resp, err := fn()
+	// Conservatively timestamp at completion of the physical exchange so dial/TLS/write
+	// latency on the previous request can never compress the gap before the next request.
+	slot.lastCompleted = p.nowFunc()
+	return resp, err
 }
 
-// --- Bounded In-Process Read-Through XML Cache ---
+type ctxNotBeforeKey struct{}
+
+func withNotBefore(ctx context.Context, t time.Time) context.Context {
+	if t.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxNotBeforeKey{}, t)
+}
+
+func notBeforeFromContext(ctx context.Context) time.Time {
+	if t, ok := ctx.Value(ctxNotBeforeKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Time{}
+}
+
+type pacingRoundTripper struct {
+	base  http.RoundTripper
+	pacer *originPacer
+}
+
+func (prt *pacingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := prt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	originKey := originKeyFromURL(req.URL)
+	notBefore := notBeforeFromContext(req.Context())
+	return prt.pacer.do(req.Context(), originKey, notBefore, func() (*http.Response, error) {
+		return base.RoundTrip(req)
+	})
+}
+
+// --- Bounded In-Process Read-Through XML Cache & Singleflight Coalescing (M03, M04) ---
 
 type cacheEntry struct {
 	body      []byte
 	fetchedAt time.Time
 	expiresAt time.Time
 	lastUsed  time.Time
+}
+
+type inflightCall struct {
+	done      chan struct{}
+	body      []byte
+	fetchedAt time.Time
+	err       error
+	cached    bool
+	abandoned bool
 }
 
 type xmlCache struct {
@@ -217,7 +293,7 @@ type xmlCache struct {
 	totalBytes int
 	nowFunc    func() time.Time
 	entries    map[string]*cacheEntry
-	inflight   map[string]chan struct{}
+	inflight   map[string]*inflightCall
 }
 
 func newXMLCache(ttl time.Duration, maxItems, maxBytes int, nowFunc func() time.Time) *xmlCache {
@@ -227,7 +303,7 @@ func newXMLCache(ttl time.Duration, maxItems, maxBytes int, nowFunc func() time.
 		maxBytes: maxBytes,
 		nowFunc:  nowFunc,
 		entries:  make(map[string]*cacheEntry),
-		inflight: make(map[string]chan struct{}),
+		inflight: make(map[string]*inflightCall),
 	}
 }
 
@@ -235,74 +311,92 @@ func (xc *xmlCache) enabled() bool {
 	return xc != nil && xc.ttl > 0 && xc.maxItems > 0 && xc.maxBytes > 0
 }
 
-func (xc *xmlCache) get(key string) ([]byte, time.Time, bool) {
-	if !xc.enabled() {
-		return nil, time.Time{}, false
-	}
-	xc.mu.Lock()
-	defer xc.mu.Unlock()
-	now := xc.nowFunc()
-	e, ok := xc.entries[key]
-	if !ok {
-		return nil, time.Time{}, false
-	}
-	if !now.Before(e.expiresAt) {
-		xc.totalBytes -= len(e.body)
-		delete(xc.entries, key)
-		return nil, time.Time{}, false
-	}
-	e.lastUsed = now
-	return e.body, e.fetchedAt, true
+type fetchOutcome struct {
+	body      []byte
+	fetchedAt time.Time
+	cached    bool
+	err       error
 }
 
-// acquireFetch either returns a cached hit, waits for an in-flight fetch of the same key,
-// or claims ownership of the fetch (returning a release func).
-func (xc *xmlCache) acquireFetch(ctx context.Context, key string) (body []byte, fetchedAt time.Time, hit bool, release func(), err error) {
+// acquireOrWait returns:
+//   - isLeader=false with outcome populated when satisfied from persistent cache or a coalesced in-flight leader;
+//   - isLeader=true with a finish callback when this caller must execute the upstream fetch.
+//
+// Waiters receive the leader's completed body or classified error directly even when the
+// response is not admitted to persistent TTL cache (e.g. >8 MiB valid XML, HTTP 500, malformed XML) (M03).
+// If the leader is canceled/abandoned before completing, non-canceled waiters wake up and retry cleanly.
+func (xc *xmlCache) acquireOrWait(ctx context.Context, key string) (isLeader bool, out fetchOutcome, finish func(body []byte, fetchedAt time.Time, err error, admitCache bool, abandoned bool)) {
 	if !xc.enabled() {
-		return nil, time.Time{}, false, func() {}, nil
+		return true, fetchOutcome{}, func([]byte, time.Time, error, bool, bool) {}
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, fetchOutcome{err: err}, nil
+		}
 		xc.mu.Lock()
 		now := xc.nowFunc()
 		if e, ok := xc.entries[key]; ok {
 			if now.Before(e.expiresAt) {
 				e.lastUsed = now
+				body := e.body
+				fetchedAt := e.fetchedAt
 				xc.mu.Unlock()
-				return e.body, e.fetchedAt, true, func() {}, nil
+				return false, fetchOutcome{body: body, fetchedAt: fetchedAt, cached: true}, nil
 			}
 			xc.totalBytes -= len(e.body)
 			delete(xc.entries, key)
 		}
-		if ch, busy := xc.inflight[key]; busy {
+		if call, busy := xc.inflight[key]; busy {
 			xc.mu.Unlock()
 			select {
-			case <-ch:
-				continue
+			case <-call.done:
+				if call.abandoned {
+					// Leader was canceled; loop to check cache or become the new leader.
+					continue
+				}
+				return false, fetchOutcome{
+					body:      call.body,
+					fetchedAt: call.fetchedAt,
+					cached:    call.cached,
+					err:       call.err,
+				}, nil
 			case <-ctx.Done():
-				return nil, time.Time{}, false, nil, ctx.Err()
+				return false, fetchOutcome{err: ctx.Err()}, nil
 			}
 		}
-		done := make(chan struct{})
-		xc.inflight[key] = done
+
+		call := &inflightCall{done: make(chan struct{})}
+		xc.inflight[key] = call
 		xc.mu.Unlock()
-		return nil, time.Time{}, false, func() {
-			xc.mu.Lock()
-			if cur, ok := xc.inflight[key]; ok && cur == done {
-				delete(xc.inflight, key)
-			}
-			close(done)
-			xc.mu.Unlock()
-		}, nil
+
+		var once sync.Once
+		finishFn := func(body []byte, fetchedAt time.Time, err error, admitCache bool, abandoned bool) {
+			once.Do(func() {
+				xc.mu.Lock()
+				cached := false
+				if !abandoned && err == nil && admitCache {
+					cached = xc.putLocked(key, body, fetchedAt)
+				}
+				call.body = body
+				call.fetchedAt = fetchedAt
+				call.err = err
+				call.cached = cached
+				call.abandoned = abandoned
+				if cur, ok := xc.inflight[key]; ok && cur == call {
+					delete(xc.inflight, key)
+				}
+				close(call.done)
+				xc.mu.Unlock()
+			})
+		}
+		return true, fetchOutcome{}, finishFn
 	}
 }
 
-func (xc *xmlCache) put(key string, body []byte, fetchedAt time.Time) {
+func (xc *xmlCache) putLocked(key string, body []byte, fetchedAt time.Time) bool {
 	if !xc.enabled() || len(body) == 0 || len(body) > xc.maxBytes {
-		return
+		return false
 	}
-	xc.mu.Lock()
-	defer xc.mu.Unlock()
-
 	now := xc.nowFunc()
 	// Prune expired entries first.
 	for k, e := range xc.entries {
@@ -340,6 +434,7 @@ func (xc *xmlCache) put(key string, body []byte, fetchedAt time.Time) {
 		lastUsed:  now,
 	}
 	xc.totalBytes += len(copied)
+	return true
 }
 
 func originKeyFromURL(u *url.URL) string {
@@ -369,10 +464,10 @@ func equalFoldASCII(a, b string) bool {
 }
 
 // ValidateLoopbackBaseURL strictly validates and canonicalizes a SENADO_BASE_URL override
-// for local testing only. Accepts only localhost, 127.0.0.1, or [::1], rejecting empty/whitespace,
-// invalid UTF-8, non-loopback or unlisted loopback hosts, Unicode lookalikes, unbracketed IPv6
-// authorities, userinfo, queries, fragments, IPv6 zone IDs, and empty ports, and lowercases
-// scheme and host so mixed-case LOCALHOST never bypasses proxy/dialer policy.
+// for local testing only. Accepts only origin-only loopback URLs (localhost, 127.0.0.1, or [::1],
+// with no path other than optional trailing "/"), rejecting empty/whitespace, invalid UTF-8,
+// non-loopback or unlisted loopback hosts, Unicode lookalikes, unbracketed IPv6 authorities,
+// userinfo, paths, queries, fragments, IPv6 zone IDs, and empty ports, and lowercases scheme and host.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", &ValidationError{Message: "SENADO_BASE_URL must be valid UTF-8"}
@@ -404,6 +499,9 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if u.Fragment != "" {
 		return "", &ValidationError{Message: "SENADO_BASE_URL must not include a fragment"}
 	}
+	if u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+		return "", &ValidationError{Message: "SENADO_BASE_URL must be an origin without a path"}
+	}
 	if u.Host == "" {
 		return "", &ValidationError{Message: "SENADO_BASE_URL must include a loopback host"}
 	}
@@ -425,6 +523,8 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 		return "", &ValidationError{Message: "SENADO_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
 	u.Scheme = scheme
+	u.Path = ""
+	u.RawPath = ""
 	canonHost := strings.ToLower(host)
 	if port != "" {
 		u.Host = net.JoinHostPort(canonHost, port)
@@ -445,18 +545,47 @@ func isAllowedLoopbackHost(host string) bool {
 
 // Client is a hardened read-only HTTP GET client for Spain's Senate Open Data XML portal.
 type Client struct {
-	baseURL       string
-	loopbackOnly  bool
-	httpClient    *http.Client
-	minInterval   time.Duration
-	retryDelay    time.Duration
-	cacheTTL      time.Duration
-	cacheMaxItems int
-	cacheMaxBytes int
-	nowFunc       func() time.Time
-	sleepFunc     func(context.Context, time.Duration) error
-	pacer         *originPacer
-	cache         *xmlCache
+	baseURL           string
+	loopbackOnly      bool
+	httpClient        *http.Client
+	minInterval       time.Duration
+	retryDelay        time.Duration
+	cacheTTL          time.Duration
+	cacheMaxItems     int
+	cacheMaxBytes     int
+	nowFunc           func() time.Time
+	sleepFunc         func(context.Context, time.Duration) error
+	customMinInterval bool
+	customClock       bool
+	customSleep       bool
+	pacer             *originPacer
+	cache             *xmlCache
+}
+
+func hardenTransport(tr *http.Transport, loopbackOnly bool) *http.Transport {
+	trCopy := tr.Clone()
+	// Prevent transparent HTTP/1.1 keep-alive replays and HTTP/2 multiplexed replays
+	// that would bypass origin pacing and the single-retry budget (H01).
+	// Use Go 1.24+ http.Protocols (HTTP/1 only) and clear any cloned h2 NextProtos
+	// so TLS ALPN never negotiates HTTP/2 without an HTTP/2 handler.
+	trCopy.DisableKeepAlives = true
+	trCopy.ForceAttemptHTTP2 = false
+	trCopy.TLSNextProto = nil
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	trCopy.Protocols = &protocols
+	if trCopy.TLSClientConfig != nil {
+		trCopy.TLSClientConfig = trCopy.TLSClientConfig.Clone()
+		trCopy.TLSClientConfig.NextProtos = nil
+	}
+	if trCopy.ResponseHeaderTimeout == 0 {
+		trCopy.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	if loopbackOnly {
+		trCopy.Proxy = nil
+		trCopy.DialContext = makeLoopbackDialContext()
+	}
+	return trCopy
 }
 
 // NewClient constructs a hardened read-only Senado client with >= 60s per-origin pacing
@@ -477,30 +606,33 @@ func NewClient(opts ...ClientOption) *Client {
 			opt(c)
 		}
 	}
-	c.pacer = newOriginPacer(c.minInterval, c.nowFunc, c.sleepFunc)
+	if !c.customClock && !c.customSleep && c.minInterval == defaultMinInterval {
+		c.pacer = defaultSharedPacer
+	} else {
+		c.pacer = newOriginPacer(c.minInterval, c.nowFunc, c.sleepFunc)
+	}
 	c.cache = newXMLCache(c.cacheTTL, c.cacheMaxItems, c.cacheMaxBytes, c.nowFunc)
-	redirectChecker := makeRedirectChecker(c.baseURL, c.pacer)
+	redirectChecker := makeRedirectChecker(c.baseURL)
+
+	var baseRT http.RoundTripper
 	if c.httpClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if c.loopbackOnly {
-			tr.Proxy = nil
-			tr.DialContext = makeLoopbackDialContext()
-		}
+		baseRT = hardenTransport(http.DefaultTransport.(*http.Transport), c.loopbackOnly)
 		c.httpClient = &http.Client{
-			Transport:     tr,
+			Transport:     &pacingRoundTripper{base: baseRT, pacer: c.pacer},
 			CheckRedirect: redirectChecker,
 		}
 	} else {
 		cloned := *c.httpClient
 		cloned.CheckRedirect = redirectChecker
-		if c.loopbackOnly {
-			if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
-				trCopy := tr.Clone()
-				trCopy.Proxy = nil
-				trCopy.DialContext = makeLoopbackDialContext()
-				cloned.Transport = trCopy
-			}
+		switch tr := cloned.Transport.(type) {
+		case nil:
+			baseRT = hardenTransport(http.DefaultTransport.(*http.Transport), c.loopbackOnly)
+		case *http.Transport:
+			baseRT = hardenTransport(tr, c.loopbackOnly)
+		default:
+			baseRT = tr
 		}
+		cloned.Transport = &pacingRoundTripper{base: baseRT, pacer: c.pacer}
 		c.httpClient = &cloned
 	}
 	return c
@@ -568,10 +700,10 @@ func canonicalQuery(raw string) (string, bool) {
 }
 
 // makeRedirectChecker enforces strict RFC 6454 origin parity (scheme, host, port),
-// canonical path parity, canonical query parity (blocking redirects that alter tipoFich/legis
-// or inject foreign parameters), and per-origin crawl pacing on permitted hops,
-// without leaking raw redirect destination URLs in error messages.
-func makeRedirectChecker(baseRaw string, pacer *originPacer) func(req *http.Request, via []*http.Request) error {
+// canonical path parity, and canonical query parity (blocking redirects that alter tipoFich/legis
+// or inject foreign parameters) without leaking raw redirect destination URLs.
+// Per-hop crawl pacing is enforced automatically by pacingRoundTripper.RoundTrip.
+func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
@@ -611,14 +743,6 @@ func makeRedirectChecker(baseRaw string, pacer *originPacer) func(req *http.Requ
 		if !okOrig || !okTarget || origQ != targetQ || req.URL.ForceQuery != via[0].URL.ForceQuery {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted redirect with altered query parameters (blocked)"}}
 		}
-		if pacer != nil {
-			if err := pacer.wait(req.Context(), originKeyFromURL(req.URL), time.Time{}); err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return &nonRetryableError{err: err}
-				}
-				return &nonRetryableError{err: &UpstreamError{Message: "redirect pacing interrupted"}}
-			}
-		}
 		return nil
 	}
 }
@@ -633,35 +757,88 @@ func (c *Client) datasetEndpoint(tipoFich int, legis int) (endpoint, cacheKey st
 	return c.baseURL + PathOpenData + "?" + encoded, encoded
 }
 
-// fetchDataset fetches raw XML for a dataset, using the bounded read-through cache when warm
-// and only caching payloads that pass parseValidate.
+// fetchDataset fetches raw XML for a dataset, using the bounded read-through cache when warm,
+// coalescing simultaneous in-flight callers even on uncacheable or failed outcomes (M03),
+// and ensuring canceled owners never populate the cache (M04).
 func (c *Client) fetchDataset(ctx context.Context, tipoFich, legis int, routeLabel string, parseFn func([]byte) error) (time.Time, bool, error) {
 	endpoint, cacheKey := c.datasetEndpoint(tipoFich, legis)
 
-	cachedBody, cachedAt, hit, release, err := c.cache.acquireFetch(ctx, cacheKey)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	defer release()
-
-	if hit {
-		if err := parseFn(cachedBody); err != nil {
+	isLeader, out, finish := c.cache.acquireOrWait(ctx, cacheKey)
+	if !isLeader {
+		if out.err != nil {
+			return time.Time{}, false, out.err
+		}
+		if err := ctx.Err(); err != nil {
 			return time.Time{}, false, err
 		}
-		return cachedAt, true, nil
+		if err := parseFn(out.body); err != nil {
+			return time.Time{}, false, err
+		}
+		return out.fetchedAt, out.cached, nil
 	}
+
+	finished := false
+	defer func() {
+		if !finished {
+			finish(nil, time.Time{}, context.Canceled, false, true)
+		}
+	}()
 
 	body, err := c.getBytes(ctx, endpoint, "application/xml, text/xml", routeLabel)
 	if err != nil {
+		abandoned := errors.Is(err, context.Canceled) || ctx.Err() != nil
+		finish(nil, time.Time{}, err, false, abandoned)
+		finished = true
 		return time.Time{}, false, err
 	}
 	fetchedAt := c.nowFunc().UTC()
 
+	// Check cancellation before parsing (M04).
+	if cerr := ctx.Err(); cerr != nil {
+		finish(nil, time.Time{}, cerr, false, true)
+		finished = true
+		return time.Time{}, false, cerr
+	}
+
 	if err := parseFn(body); err != nil {
+		abandoned := errors.Is(err, context.Canceled) || ctx.Err() != nil
+		finish(nil, time.Time{}, err, false, abandoned)
+		finished = true
 		return time.Time{}, false, err
 	}
-	c.cache.put(cacheKey, body, fetchedAt)
+
+	// Check cancellation right after parsing and before cache publication (M04).
+	if cerr := ctx.Err(); cerr != nil {
+		finish(nil, time.Time{}, cerr, false, true)
+		finished = true
+		return time.Time{}, false, cerr
+	}
+
+	finish(body, fetchedAt, nil, true, false)
+	finished = true
 	return fetchedAt, false, nil
+}
+
+func validateDeclaredLegislature(declared string, requested int, kind string) error {
+	s := strings.TrimSpace(declared)
+	if s == "" {
+		return nil
+	}
+	n, ok := ParseLegislatureNumber(s)
+	if !ok {
+		return &UpstreamError{Message: fmt.Sprintf("%s XML declared unrecognized legislature %q for requested legislature %d", kind, s, requested)}
+	}
+	if n != requested {
+		return &UpstreamError{Message: fmt.Sprintf("%s XML declared legislature %q, which contradicts requested legislature %d", kind, s, requested)}
+	}
+	return nil
+}
+
+func reversedFullName(first, last string) string {
+	if first == "" || last == "" {
+		return ""
+	}
+	return last + ", " + first
 }
 
 // --- Public Dataset Methods ---
@@ -676,7 +853,10 @@ func (c *Client) Groups(ctx context.Context, opts GroupsOptions) (*GroupsResult,
 	fetchedAt, cached, err := c.fetchDataset(ctx, TipoFichGroups, opts.Legislature, "senado_groups", func(b []byte) error {
 		var perr error
 		parsed, perr = ParseGroupsXML(ctx, b)
-		return perr
+		if perr != nil {
+			return perr
+		}
+		return validateDeclaredLegislature(parsed.LegislatureXML, opts.Legislature, "groups")
 	})
 	if err != nil {
 		return nil, err
@@ -815,7 +995,10 @@ func (c *Client) Committees(ctx context.Context, opts CommitteesOptions) (*Commi
 	fetchedAt, cached, err := c.fetchDataset(ctx, TipoFichCommittees, opts.Legislature, "senado_committees", func(b []byte) error {
 		var perr error
 		parsed, perr = ParseCommitteesXML(ctx, b)
-		return perr
+		if perr != nil {
+			return perr
+		}
+		return validateDeclaredLegislature(parsed.LegislatureXML, opts.Legislature, "committees")
 	})
 	if err != nil {
 		return nil, err
@@ -871,7 +1054,10 @@ func (c *Client) Initiatives(ctx context.Context, opts InitiativesOptions) (*Ini
 	fetchedAt, cached, err := c.fetchDataset(ctx, TipoFichInitiatives, opts.Legislature, "senado_initiatives", func(b []byte) error {
 		var perr error
 		parsed, perr = ParseInitiativesXML(ctx, b)
-		return perr
+		if perr != nil {
+			return perr
+		}
+		return validateDeclaredLegislature(parsed.LegislatureXML, opts.Legislature, "initiatives")
 	})
 	if err != nil {
 		return nil, err
@@ -940,6 +1126,7 @@ func (c *Client) Senators(ctx context.Context, opts SenatorsOptions) (*SenatorsR
 	foldedParty := FoldLatinSearch(opts.Party)
 	foldedQ := FoldLatinSearch(opts.Query)
 
+	indeterminateLegis := 0
 	matched := make([]Senator, 0, len(parsed.Senators))
 	for i, s := range parsed.Senators {
 		if i&31 == 0 {
@@ -947,8 +1134,15 @@ func (c *Client) Senators(ctx context.Context, opts SenatorsOptions) (*SenatorsR
 				return nil, err
 			}
 		}
-		if opts.Legislature > 0 && !LegislatureMatches(s.Legislature, opts.Legislature) {
-			continue
+		if opts.Legislature > 0 {
+			term, ok := ParseLegislatureNumber(s.Legislature)
+			if !ok {
+				indeterminateLegis++
+				continue
+			}
+			if term != opts.Legislature {
+				continue
+			}
 		}
 		if foldedGroup != "" && !senatorMatchesGroup(s, foldedGroup) {
 			continue
@@ -962,6 +1156,14 @@ func (c *Client) Senators(ctx context.Context, opts SenatorsOptions) (*SenatorsR
 		matched = append(matched, s)
 	}
 
+	warnings := append([]string(nil), parsed.Warnings...)
+	if opts.Legislature > 0 && indeterminateLegis > 0 {
+		if len(parsed.Senators) > 0 && indeterminateLegis == len(parsed.Senators) {
+			return nil, &UpstreamError{Message: "senators dataset contained no parseable <legislatura> values to evaluate --legis filter"}
+		}
+		warnings = append(warnings, fmt.Sprintf("excluded %d senator record(s) with missing or unrecognized <legislatura> while filtering by --legis %d", indeterminateLegis, opts.Legislature))
+	}
+
 	totalMatching := len(matched)
 	if opts.Limit > 0 && len(matched) > opts.Limit {
 		matched = matched[:opts.Limit]
@@ -969,7 +1171,7 @@ func (c *Client) Senators(ctx context.Context, opts SenatorsOptions) (*SenatorsR
 
 	notes := []string{HistoricalSenatorsNote, RobotsPolicyNote}
 	if opts.Party != "" {
-		notes = append(notes, "The historical tipoFich=10 XML exposes parliamentary group fields rather than a dedicated political party element on most records; --party matches any party field when present as well as parliamentary group fields (use hemiciclo or groups for explicit current-legislature party breakdowns).")
+		notes = append(notes, "The historical tipoFich=10 XML exposes parliamentary group fields rather than a dedicated political party element on most records; --party matches explicit party fields when present and falls back to reliable parliamentary group fields otherwise (use hemiciclo or groups for explicit current-legislature party breakdowns).")
 	}
 
 	var legPtr *int
@@ -990,33 +1192,53 @@ func (c *Client) Senators(ctx context.Context, opts SenatorsOptions) (*SenatorsR
 		Count:          len(matched),
 		Senators:       matched,
 		Notes:          notes,
-		Warnings:       parsed.Warnings,
+		Warnings:       warnings,
 		License:        LicenseAttribution,
 		Source:         SourceSenators,
 	}, nil
 }
 
 func senatorMatchesGroup(s Senator, foldedGroup string) bool {
+	if s.GroupColumnsShifted {
+		// On shifted upstream records, grupoCod carries appointment text and grupoSiglas carries
+		// the numeric group code while grupoNombre carries the group acronym; never match
+		// appointment text as a parliamentary group (M08).
+		if strings.Contains(FoldLatinSearch(s.GroupName), foldedGroup) {
+			return true
+		}
+		if isDigitsOnly(s.GroupAcronym) && strings.Contains(FoldLatinSearch(s.GroupAcronym), foldedGroup) {
+			return true
+		}
+		return false
+	}
 	return strings.Contains(FoldLatinSearch(s.GroupCode), foldedGroup) ||
 		strings.Contains(FoldLatinSearch(s.GroupAcronym), foldedGroup) ||
 		strings.Contains(FoldLatinSearch(s.GroupName), foldedGroup)
 }
 
 func senatorMatchesParty(s Senator, foldedParty string) bool {
-	if s.Party != "" && strings.Contains(FoldLatinSearch(s.Party), foldedParty) {
-		return true
+	hasExplicitParty := s.Party != "" || s.PartyName != "" || s.PartyAcronym != ""
+	if hasExplicitParty {
+		return strings.Contains(FoldLatinSearch(s.Party), foldedParty) ||
+			strings.Contains(FoldLatinSearch(s.PartyName), foldedParty) ||
+			strings.Contains(FoldLatinSearch(s.PartyAcronym), foldedParty)
 	}
 	return senatorMatchesGroup(s, foldedParty)
 }
 
 func senatorMatchesQuery(s Senator, foldedQ string) bool {
-	return strings.Contains(FoldLatinSearch(s.FullName), foldedQ) ||
-		strings.Contains(FoldLatinSearch(s.LastName+", "+s.FirstName), foldedQ) ||
-		strings.Contains(FoldLatinSearch(s.OriginPlace), foldedQ) ||
+	if strings.Contains(FoldLatinSearch(s.FullName), foldedQ) {
+		return true
+	}
+	if rev := reversedFullName(s.FirstName, s.LastName); rev != "" && strings.Contains(FoldLatinSearch(rev), foldedQ) {
+		return true
+	}
+	return strings.Contains(FoldLatinSearch(s.OriginPlace), foldedQ) ||
 		strings.Contains(FoldLatinSearch(s.OriginLabel), foldedQ) ||
-		strings.Contains(FoldLatinSearch(s.GroupName), foldedQ) ||
-		strings.Contains(FoldLatinSearch(s.GroupAcronym), foldedQ) ||
-		strings.Contains(FoldLatinSearch(s.Party), foldedQ)
+		senatorMatchesGroup(s, foldedQ) ||
+		strings.Contains(FoldLatinSearch(s.Party), foldedQ) ||
+		strings.Contains(FoldLatinSearch(s.PartyName), foldedQ) ||
+		strings.Contains(FoldLatinSearch(s.PartyAcronym), foldedQ)
 }
 
 // Sessions fetches plenary sessions (tipoFich=14&legis=<L>).
@@ -1029,7 +1251,15 @@ func (c *Client) Sessions(ctx context.Context, opts SessionsOptions) (*SessionsR
 	fetchedAt, cached, err := c.fetchDataset(ctx, TipoFichSessions, opts.Legislature, "senado_sessions", func(b []byte) error {
 		var perr error
 		parsed, perr = ParseSessionsXML(ctx, b)
-		return perr
+		if perr != nil {
+			return perr
+		}
+		for _, s := range parsed.Sessions {
+			if err := validateDeclaredLegislature(s.Legislature, opts.Legislature, "sessions"); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -1047,8 +1277,8 @@ func (c *Client) Sessions(ctx context.Context, opts SessionsOptions) (*SessionsR
 			}
 		}
 		if hasDateFilter {
-			iso, ok := extractStrictISODate(s.StartDate)
-			if !ok {
+			iso := s.parsedISODate
+			if iso == "" {
 				skippedUnparseableDate++
 				continue
 			}
@@ -1127,8 +1357,8 @@ func (c *Client) Agenda(ctx context.Context, opts AgendaOptions) (*AgendaResult,
 			}
 		}
 		if hasDateFilter {
-			iso, ok := extractStrictISODate(e.Date)
-			if !ok {
+			iso := e.parsedISODate
+			if iso == "" {
 				skippedUnparseableDate++
 				continue
 			}
@@ -1139,10 +1369,12 @@ func (c *Client) Agenda(ctx context.Context, opts AgendaOptions) (*AgendaResult,
 				continue
 			}
 		}
-		if foldedSenator != "" &&
-			!strings.Contains(FoldLatinSearch(e.FullName), foldedSenator) &&
-			!strings.Contains(FoldLatinSearch(e.LastName+", "+e.FirstName), foldedSenator) {
-			continue
+		if foldedSenator != "" {
+			rev := reversedFullName(e.FirstName, e.LastName)
+			if !strings.Contains(FoldLatinSearch(e.FullName), foldedSenator) &&
+				(rev == "" || !strings.Contains(FoldLatinSearch(rev), foldedSenator)) {
+				continue
+			}
 		}
 		if foldedQ != "" &&
 			!strings.Contains(FoldLatinSearch(e.Activity), foldedQ) &&
@@ -1240,7 +1472,11 @@ func (c *Client) Hemiciclo(ctx context.Context, opts HemicicloOptions) (*Hemicic
 
 	notes := []string{RobotsPolicyNote}
 	if len(parsed.Seats) < hemicicloLowSeatLimit {
-		notes = append(notes, fmt.Sprintf("This hemiciclo snapshot contains %d seat(s) (fewer than %d); this can occur during Cortes Generales dissolution, electoral transitions, or partial parliamentary renewals and is reported verbatim without assuming 265 seats.", len(parsed.Seats), hemicicloLowSeatLimit))
+		if parsed.SkippedEmpty == 0 && parsed.IncompleteCount == 0 {
+			notes = append(notes, fmt.Sprintf("This hemiciclo snapshot contains %d seat(s) (fewer than %d); this can occur during Cortes Generales dissolution, electoral transitions, or partial parliamentary renewals and is reported verbatim without assuming 265 seats.", len(parsed.Seats), hemicicloLowSeatLimit))
+		} else {
+			notes = append(notes, fmt.Sprintf("This hemiciclo snapshot retained %d non-blank seat record(s) from %d source <escaño> element(s) (skipped %d completely blank element(s); %d partially populated record(s) lacked seat number, senator name, and party; fewer than %d retained seats).", len(parsed.Seats), parsed.SourceRecords, parsed.SkippedEmpty, parsed.IncompleteCount, hemicicloLowSeatLimit))
+		}
 	}
 
 	return &HemicicloResult{
@@ -1263,18 +1499,6 @@ func (c *Client) Hemiciclo(ctx context.Context, opts HemicicloOptions) (*Hemicic
 	}, nil
 }
 
-func extractStrictISODate(raw string) (string, bool) {
-	if len(raw) < 10 {
-		return "", false
-	}
-	cand := raw[:10]
-	t, err := time.Parse("2006-01-02", cand)
-	if err != nil || t.Format("2006-01-02") != cand {
-		return "", false
-	}
-	return cand, true
-}
-
 // --- Low-Level Hardened HTTP GET ---
 
 func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel string) ([]byte, error) {
@@ -1284,11 +1508,9 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 		defer cancel()
 	}
 
-	parsedURL, err := url.Parse(endpoint)
-	if err != nil {
+	if _, err := url.Parse(endpoint); err != nil {
 		return nil, &UpstreamError{Message: fmt.Sprintf("failed to parse endpoint for %s", routeLabel)}
 	}
-	originKey := originKeyFromURL(parsedURL)
 
 	var (
 		lastErr   error
@@ -1301,14 +1523,9 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 			}
 			return nil, err
 		}
-		if err := c.pacer.wait(ctx, originKey, notBefore); err != nil {
-			if attempt > 0 && lastErr != nil && errors.Is(err, context.DeadlineExceeded) {
-				return nil, lastErr
-			}
-			return nil, err
-		}
 
-		body, retryWait, err := c.doSingleGET(ctx, endpoint, accept, routeLabel)
+		reqCtx := withNotBefore(ctx, notBefore)
+		body, retryWait, err := c.doSingleGET(reqCtx, endpoint, accept, routeLabel)
 		if err == nil {
 			return body, nil
 		}
@@ -1316,6 +1533,9 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 
 		var nr *nonRetryableError
 		if errors.As(err, &nr) {
+			if attempt > 0 && lastErr != nil && errors.Is(nr.err, context.DeadlineExceeded) {
+				return nil, nr.err
+			}
 			return nil, nr.err
 		}
 		if ctx.Err() != nil {
@@ -1343,6 +1563,63 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 	return nil, lastErr
 }
 
+func isPermanentTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		certInvalid x509.CertificateInvalidError
+		sysRoots    x509.SystemRootsError
+		constraint  x509.ConstraintViolationError
+		insecureAlg x509.InsecureAlgorithmError
+		critExt     x509.UnhandledCriticalExtension
+		verifyErr   *tls.CertificateVerificationError
+		recHdrErr   tls.RecordHeaderError
+		alertErr    tls.AlertError
+	)
+	return errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &sysRoots) ||
+		errors.As(err, &constraint) ||
+		errors.As(err, &insecureAlg) ||
+		errors.As(err, &critExt) ||
+		errors.As(err, &verifyErr) ||
+		errors.As(err, &recHdrErr) ||
+		errors.As(err, &alertErr)
+}
+
+func validateHTTPContentTypeCharset(vals []string, routeLabel string) error {
+	if len(vals) == 0 {
+		return nil
+	}
+	var seenCharset string
+	for _, raw := range vals {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		_, params, err := mime.ParseMediaType(trimmed)
+		if err != nil {
+			return &UpstreamError{Message: fmt.Sprintf("Senado de España returned malformed Content-Type header on %s", routeLabel)}
+		}
+		cs := strings.TrimSpace(strings.ToLower(params["charset"]))
+		if cs == "" {
+			continue
+		}
+		if cs != "utf-8" && cs != "utf8" {
+			return &UpstreamError{Message: fmt.Sprintf("Senado de España response for %s declared unsupported HTTP charset (expected UTF-8)", routeLabel)}
+		}
+		if seenCharset != "" && seenCharset != "utf-8" {
+			return &UpstreamError{Message: fmt.Sprintf("Senado de España response for %s declared conflicting HTTP charsets", routeLabel)}
+		}
+		seenCharset = "utf-8"
+	}
+	return nil
+}
+
 func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel string) ([]byte, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -1359,6 +1636,9 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 		var nr *nonRetryableError
 		if errors.As(err, &nr) {
 			return nil, -1, nr
+		}
+		if isPermanentTLSError(err) {
+			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("TLS verification or handshake failed fetching %s", routeLabel)}}
 		}
 		if isMalformedRedirectError(err) {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", routeLabel)}}
@@ -1414,6 +1694,10 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 		}}
 	}
 
+	if err := validateHTTPContentTypeCharset(resp.Header.Values("Content-Type"), routeLabel); err != nil {
+		return nil, -1, &nonRetryableError{err: err}
+	}
+
 	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
@@ -1466,14 +1750,7 @@ func normalizeRetryAfterHeader(raw string) string {
 	if val == "" || len(val) > 64 {
 		return ""
 	}
-	allDigits := true
-	for i := 0; i < len(val); i++ {
-		if val[i] < '0' || val[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
+	if isDigitsOnly(val) {
 		if len(val) > 10 {
 			return ""
 		}
@@ -1529,14 +1806,7 @@ func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {
 	if len(val) > 64 {
 		return -1, false
 	}
-	allDigits := true
-	for i := 0; i < len(val); i++ {
-		if val[i] < '0' || val[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
+	if isDigitsOnly(val) {
 		secs, err := strconv.ParseUint(val, 10, 64)
 		if err != nil || secs > maxRetryAfterSecs {
 			return -1, false

@@ -16,8 +16,8 @@ Standalone, zero-dependency Go 1.24 CLI and read-only stdio MCP server for Spain
   - `hemiciclo` (`tipoFich=20`) — Current hemiciclo seat snapshot (reports exact seat count verbatim without assuming 265 seats during Cortes transitions)
   - `organigrama` (`tipoFich=5`) — Senate administrative organizational chart
 - **JSON-first CLI with terminal-safe `--human` output** and stable exit codes (`0/1/2/3`).
-- **Hardened read-only stdio MCP server** (`senado mcp`) exposing 6 read-only tools with compact JSON framing, byte-bounded output queues, and strict JSON-RPC 2.0 validation.
-- **Strict `robots.txt` compliance**: `https://www.senado.es/robots.txt` declares `Crawl-delay: 60`. `senado-cli` uses an honest descriptive User-Agent (`senado-cli/0.1 (+https://github.com/AbrahamCete/senado-cli)`), enforces a shared per-origin pacer (`>= 60s` between uncached outbound requests within a process), and maintains a bounded in-process read-through XML cache (10-minute TTL, max 16 entries, 8 MiB cap) so consecutive MCP queries reuse cached XML without hammering `www.senado.es`.
+- **Hardened read-only stdio MCP server** (`senado mcp`) exposing 6 read-only tools with compact JSON framing, 2 MiB per-frame input/output caps, 8 MiB output queue byte cap, `id: null` in-flight collision reporting, and strict JSON-RPC 2.0 validation.
+- **Strict `robots.txt` compliance**: `https://www.senado.es/robots.txt` declares `Crawl-delay: 60`. `senado-cli` uses an honest descriptive User-Agent (`senado-cli/0.1 (+https://github.com/AbrahamCete/senado-cli)`), enforces a process-shared per-origin gate (`>= 60s` between physical outbound requests measured from completion, with connection reuse disabled to prevent transparent transport replays), and maintains a bounded in-process read-through XML cache with in-flight coalescing (10-minute TTL, max 16 entries, 8 MiB cap) so consecutive MCP queries reuse cached XML without hammering `www.senado.es`.
 
 ## Installation
 
@@ -96,19 +96,19 @@ Exposed tools (all marked `readOnlyHint: true`, `destructiveHint: false`, `idemp
 
 ## Data Source, Licensing & Known Upstream Quirks
 
-- **Source & License**: Official Senado de España Open Data portal (`https://www.senado.es/web/ficopendataservlet`), published under **CC-BY 4.0** (attribution: Senado de España).
-- **`robots.txt` `Crawl-delay: 60`**: Within a single process (`senado mcp` or the Go client), uncached outbound requests to `www.senado.es` are paced at least 60 seconds apart, while repeated queries for the same `tipoFich` dataset are served from the 10-minute in-process XML cache. Independent CLI invocations should be spaced externally.
-- **`tipoFich=10` (Historical Senators)**: Contains all senators since 1977 in a single XML file; filtering is applied client-side. Some upstream records exhibit shifted XML columns (`procedLugar` / `grupoCod` / `grupoSiglas` / `grupoNombre`), which are preserved verbatim without dropping records.
-- **`tipoFich=20` (Hemiciclo)**: Reports the exact seat count from the upstream XML snapshot verbatim without assuming 265 seats, adding an explicit note when fewer than 200 seats are present (for example during Cortes Generales dissolution or parliamentary transitions).
-- **No fabricated values**: Missing or unparseable counts/dates are omitted (or flagged in `warnings`) rather than coerced to `0` or empty defaults.
+- **Source & License**: Official Senado de España Open Data portal (`https://www.senado.es/web/ficopendataservlet`), published under **CC-BY 4.0** ([https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/), attribution: Senado de España). `senado-cli` parses, normalizes, and optionally filters the official XML payloads into JSON or sanitized terminal output; attribution travels on all JSON and `--human` outputs (including empty filter results).
+- **`robots.txt` `Crawl-delay: 60` & Timeouts**: Within a single process (`senado mcp` or multiple Go `senado.Client` instances), uncached outbound requests to `www.senado.es` are serialized and spaced at least 60 seconds apart from physical completion, while repeated queries for the same `tipoFich` dataset are served from the 10-minute in-process XML cache. The default cancellable request/tool budget is `90s` (with a `25s` per-attempt response header timeout) so one cooldown or single retry can complete; when a caller sets a shorter `--timeout` or deadline than the remaining cooldown, `senado-cli` fails fast with a `timeout` error carrying a structured `retry_after` wait in seconds. Independent CLI invocations should be spaced externally.
+- **`tipoFich=10` (Historical Senators)**: Contains all senators since 1977 in a single XML file; filtering is applied client-side (indeterminate or unrecognized `<legislatura>` rows are warned/reported rather than silently treated as ordinary mismatches). Some upstream records exhibit shifted XML columns (`procedLugar` / `grupoCod` / `grupoSiglas` / `grupoNombre`); raw columns are preserved verbatim with `group_columns_shifted: true` and excluded from unreliable `--group`/`--party` matching, with caveats surfaced in both JSON and `--human` output.
+- **`tipoFich=20` (Hemiciclo)**: Retains partially populated seat records (warning when identifying fields are absent) and reports exact seat counts without assuming 265 seats, adding an explicit note when fewer than 200 seats are present (for example during Cortes Generales dissolution or parliamentary transitions).
+- **No fabricated values**: Missing or unparseable counts/dates are omitted (or flagged in `warnings`) rather than coerced to `0` or empty defaults; absent vs present-empty party lists are preserved distinctly.
 
 ## Network, Proxy & Security Hardening
 
 - Standard `HTTPS_PROXY` / `HTTP_PROXY` environment variables are honored for real upstream traffic to `www.senado.es`.
-- `SENADO_BASE_URL` is strictly restricted to loopback origins (`localhost`, `127.0.0.1`, `[::1]`) for local testing only; an explicitly empty or whitespace value fails closed with exit code `2`. Loopback overrides disable proxy usage (`Proxy: nil`) and enforce a loopback-only dialer.
-- Redirects are restricted to exact same-origin, canonical path, and canonical query parity (max 4 hops).
-- Responses are capped at 16 MiB and parsed with strict streaming stdlib `encoding/xml` (no entity expansion, full validation through `EOF`, depth/element/record caps).
-- HTTP `403`, `429`, `404`, `500`, `502`, and `504` fail immediately with zero retries; only HTTP `503` (with absent or unambiguous `Retry-After <= 5s`) or transient network errors are retried at most once while honoring the per-origin pacer and request deadline.
+- `SENADO_BASE_URL` is strictly restricted to origin-only loopback URLs (`localhost`, `127.0.0.1`, `[::1]`, no non-root path) for local testing only; an explicitly empty or whitespace value fails closed with exit code `2`. Loopback overrides disable proxy usage (`Proxy: nil`) and enforce a loopback-only dialer.
+- Redirects are restricted to exact same-origin, canonical path, and canonical query parity (max 4 hops), with every hop paced through the origin gate.
+- Responses are capped at 16 MiB, validated for UTF-8/charset consistency, and parsed with strict streaming stdlib `encoding/xml` (no entity expansion, no directives, duplicate-attribute and nested/conflicting-scalar rejection, legislative-term consistency checks, full validation through `EOF`, depth/element/record/subitem caps).
+- HTTP `403`, `429`, `404`, `500`, `502`, `504`, and permanent TLS verification failures fail immediately with zero retries; only HTTP `503` (with absent or unambiguous `Retry-After <= 5s`) or transient network errors are retried at most once while honoring the per-origin gate and request deadline.
 
 ## Testing
 
@@ -122,4 +122,4 @@ SENADO_LIVE=1 go test -v -count=1 -run TestLive ./...
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Data provided by Senado de España under CC-BY 4.0.
+MIT — see [LICENSE](LICENSE). Data provided by Senado de España under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (normalized and optionally filtered by `senado-cli`).

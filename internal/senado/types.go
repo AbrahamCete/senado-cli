@@ -2,6 +2,8 @@ package senado
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -37,21 +39,22 @@ const (
 	TipoFichHemiciclo   = 20
 
 	// Attribution and source metadata (CC-BY 4.0).
-	LicenseAttribution = "Senado de España — Open Data (CC-BY 4.0)"
-	SourceGroups       = "Senado de España — Parliamentary Groups & Parties (tipoFich=4, CC-BY 4.0)"
-	SourceOrganigrama  = "Senado de España — Organizational Chart (tipoFich=5, CC-BY 4.0)"
-	SourceCommittees   = "Senado de España — Committees (tipoFich=7, CC-BY 4.0)"
-	SourceInitiatives  = "Senado de España — Legislative Initiatives (tipoFich=9, CC-BY 4.0)"
-	SourceSenators     = "Senado de España — Historical Senators since 1977 (tipoFich=10, CC-BY 4.0)"
-	SourceSessions     = "Senado de España — Plenary Sessions (tipoFich=14, CC-BY 4.0)"
-	SourceAgenda       = "Senado de España — Parliamentary Agenda (tipoFich=19, CC-BY 4.0)"
-	SourceHemiciclo    = "Senado de España — Current Hemiciclo Composition (tipoFich=20, CC-BY 4.0)"
+	LicenseURL         = "https://creativecommons.org/licenses/by/4.0/"
+	LicenseAttribution = "Senado de España — Open Data (CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/); official XML normalized and optionally filtered by senado-cli"
+	SourceGroups       = "Senado de España — Parliamentary Groups & Parties (https://www.senado.es/web/ficopendataservlet?tipoFich=4, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceOrganigrama  = "Senado de España — Organizational Chart (https://www.senado.es/web/ficopendataservlet?tipoFich=5, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceCommittees   = "Senado de España — Committees (https://www.senado.es/web/ficopendataservlet?tipoFich=7, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceInitiatives  = "Senado de España — Legislative Initiatives (https://www.senado.es/web/ficopendataservlet?tipoFich=9, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceSenators     = "Senado de España — Historical Senators since 1977 (https://www.senado.es/web/ficopendataservlet?tipoFich=10, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceSessions     = "Senado de España — Plenary Sessions (https://www.senado.es/web/ficopendataservlet?tipoFich=14, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceAgenda       = "Senado de España — Parliamentary Agenda (https://www.senado.es/web/ficopendataservlet?tipoFich=19, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
+	SourceHemiciclo    = "Senado de España — Current Hemiciclo Composition (https://www.senado.es/web/ficopendataservlet?tipoFich=20, CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/)"
 
 	// HistoricalSenatorsNote documents tipoFich=10 coverage and upstream column-shift quirk.
-	HistoricalSenatorsNote = "Dataset tipoFich=10 contains all historical senators since 1977; filters (--legis, --group, --party, --query) are applied client-side. Some upstream records exhibit shifted origin/group XML columns (e.g. non-numeric grupoCod or numeric grupoSiglas), which are preserved verbatim without dropping records."
+	HistoricalSenatorsNote = "Dataset tipoFich=10 contains all historical senators since 1977; filters (--legis, --group, --party, --query) are applied client-side. Some upstream records exhibit shifted origin/group XML columns (e.g. appointment text in grupoCod and numeric code in grupoSiglas); raw columns are preserved verbatim with group_columns_shifted=true and excluded from unreliable group/party matching."
 
 	// RobotsPolicyNote documents robots.txt compliance and in-process caching.
-	RobotsPolicyNote = "Honors www.senado.es robots.txt Crawl-delay: 60 via a shared per-origin pacer (>= 60s between uncached requests) plus an in-process read-through XML cache (10-minute TTL)."
+	RobotsPolicyNote = "Honors www.senado.es robots.txt Crawl-delay: 60 via a process-shared per-origin pacer (>= 60s between uncached requests) plus an in-process read-through XML cache (10-minute TTL)."
 )
 
 // ValidationError signals invalid caller arguments or configuration (CLI exit 2, MCP -32602).
@@ -67,6 +70,21 @@ type NotFoundError struct {
 }
 
 func (e *NotFoundError) Error() string { return e.Message }
+
+// CrawlDelayError signals that the required robots.txt crawl-delay exceeds the caller's remaining deadline.
+type CrawlDelayError struct {
+	WaitSeconds int
+	Message     string
+}
+
+func (e *CrawlDelayError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("robots.txt crawl-delay wait (%ds) exceeds remaining request timeout", e.WaitSeconds)
+}
+
+func (e *CrawlDelayError) Unwrap() error { return context.DeadlineExceeded }
 
 // UpstreamError signals network, HTTP, rate-limit, redirect, or malformed XML failures (CLI exit 1).
 type UpstreamError struct {
@@ -173,7 +191,7 @@ type GroupsResult struct {
 // ParliamentaryGroup represents one parliamentary group in the Senate.
 type ParliamentaryGroup struct {
 	Code              string           `json:"code,omitempty"`
-	Name              string           `json:"name"`
+	Name              string           `json:"name,omitempty"`
 	Acronym           string           `json:"acronym,omitempty"`
 	WebNotes          string           `json:"web_notes,omitempty"`
 	ConstitutionDate  string           `json:"constitution_date,omitempty"`
@@ -182,13 +200,47 @@ type ParliamentaryGroup struct {
 	ElectedSenators   *int             `json:"elected_senators,omitempty"`
 	AppointedSenators *int             `json:"appointed_senators,omitempty"`
 	Parties           []PoliticalParty `json:"parties,omitempty"`
+	PartiesPresent    bool             `json:"-"`
+}
+
+// MarshalJSON preserves the distinction between an absent <listaPartidosPoliticos> element
+// (omitted "parties" field) and a present-but-empty <listaPartidosPoliticos/> ("parties": []).
+func (g ParliamentaryGroup) MarshalJSON() ([]byte, error) {
+	if g.PartiesPresent && len(g.Parties) == 0 {
+		type groupWithEmptyParties struct {
+			Code              string           `json:"code,omitempty"`
+			Name              string           `json:"name,omitempty"`
+			Acronym           string           `json:"acronym,omitempty"`
+			WebNotes          string           `json:"web_notes,omitempty"`
+			ConstitutionDate  string           `json:"constitution_date,omitempty"`
+			DissolutionDate   string           `json:"dissolution_date,omitempty"`
+			TotalSenators     *int             `json:"total_senators,omitempty"`
+			ElectedSenators   *int             `json:"elected_senators,omitempty"`
+			AppointedSenators *int             `json:"appointed_senators,omitempty"`
+			Parties           []PoliticalParty `json:"parties"`
+		}
+		return json.Marshal(groupWithEmptyParties{
+			Code:              g.Code,
+			Name:              g.Name,
+			Acronym:           g.Acronym,
+			WebNotes:          g.WebNotes,
+			ConstitutionDate:  g.ConstitutionDate,
+			DissolutionDate:   g.DissolutionDate,
+			TotalSenators:     g.TotalSenators,
+			ElectedSenators:   g.ElectedSenators,
+			AppointedSenators: g.AppointedSenators,
+			Parties:           []PoliticalParty{},
+		})
+	}
+	type groupAlias ParliamentaryGroup
+	return json.Marshal(groupAlias(g))
 }
 
 // PoliticalParty represents a political party inside a parliamentary group.
 type PoliticalParty struct {
 	Code              string `json:"code,omitempty"`
 	Acronym           string `json:"acronym,omitempty"`
-	Name              string `json:"name"`
+	Name              string `json:"name,omitempty"`
 	URL               string `json:"url,omitempty"`
 	TotalSenators     *int   `json:"total_senators,omitempty"`
 	ElectedSenators   *int   `json:"elected_senators,omitempty"`
@@ -245,7 +297,7 @@ type CommitteesResult struct {
 // Committee represents one parliamentary committee in tipoFich=7.
 type Committee struct {
 	Code       string `json:"code,omitempty"`
-	Name       string `json:"name"`
+	Name       string `json:"name,omitempty"`
 	ShortName  string `json:"short_name,omitempty"`
 	ParentCode string `json:"parent_code,omitempty"`
 	ClassCode  string `json:"class_code,omitempty"`
@@ -273,7 +325,7 @@ type InitiativesResult struct {
 type Initiative struct {
 	ExpedientType   string                `json:"expedient_type,omitempty"`
 	ExpedientNumber string                `json:"expedient_number,omitempty"`
-	Title           string                `json:"title"`
+	Title           string                `json:"title,omitempty"`
 	PageURL         string                `json:"page_url,omitempty"`
 	Files           []InitiativeFile      `json:"files,omitempty"`
 	Amendments      []InitiativeAmendment `json:"amendments,omitempty"`
@@ -314,18 +366,21 @@ type SenatorsResult struct {
 
 // Senator represents one historical senator record from tipoFich=10.
 type Senator struct {
-	FirstName      string `json:"first_name,omitempty"`
-	LastName       string `json:"last_name,omitempty"`
-	FullName       string `json:"full_name,omitempty"`
-	Legislature    string `json:"legislature,omitempty"`
-	LastCredential string `json:"last_credential,omitempty"`
-	OriginType     string `json:"origin_type,omitempty"`
-	OriginLabel    string `json:"origin_label,omitempty"`
-	OriginPlace    string `json:"origin_place,omitempty"`
-	GroupCode      string `json:"group_code,omitempty"`
-	GroupAcronym   string `json:"group_acronym,omitempty"`
-	GroupName      string `json:"group_name,omitempty"`
-	Party          string `json:"party,omitempty"`
+	FirstName           string `json:"first_name,omitempty"`
+	LastName            string `json:"last_name,omitempty"`
+	FullName            string `json:"full_name,omitempty"`
+	Legislature         string `json:"legislature,omitempty"`
+	LastCredential      string `json:"last_credential,omitempty"`
+	OriginType          string `json:"origin_type,omitempty"`
+	OriginLabel         string `json:"origin_label,omitempty"`
+	OriginPlace         string `json:"origin_place,omitempty"`
+	GroupCode           string `json:"group_code,omitempty"`
+	GroupAcronym        string `json:"group_acronym,omitempty"`
+	GroupName           string `json:"group_name,omitempty"`
+	GroupColumnsShifted bool   `json:"group_columns_shifted,omitempty"`
+	Party               string `json:"party,omitempty"`
+	PartyAcronym        string `json:"party_acronym,omitempty"`
+	PartyName           string `json:"party_name,omitempty"`
 }
 
 // SessionsResult is the normalized JSON response for tipoFich=14.
@@ -357,6 +412,7 @@ type PlenarySession struct {
 	VotesPageURL  string `json:"votes_page_url,omitempty"`
 	VotesFileURL  string `json:"votes_file_url,omitempty"`
 	DetailFileURL string `json:"detail_file_url,omitempty"`
+	parsedISODate string
 }
 
 // AgendaResult is the normalized JSON response for tipoFich=19.
@@ -380,14 +436,15 @@ type AgendaResult struct {
 
 // AgendaEntry represents one parliamentary agenda item from tipoFich=19.
 type AgendaEntry struct {
-	FirstName string `json:"first_name,omitempty"`
-	LastName  string `json:"last_name,omitempty"`
-	FullName  string `json:"full_name,omitempty"`
-	Activity  string `json:"activity,omitempty"`
-	Date      string `json:"date,omitempty"`
-	StartTime string `json:"start_time,omitempty"`
-	EndTime   string `json:"end_time,omitempty"`
-	Location  string `json:"location,omitempty"`
+	FirstName     string `json:"first_name,omitempty"`
+	LastName      string `json:"last_name,omitempty"`
+	FullName      string `json:"full_name,omitempty"`
+	Activity      string `json:"activity,omitempty"`
+	Date          string `json:"date,omitempty"`
+	StartTime     string `json:"start_time,omitempty"`
+	EndTime       string `json:"end_time,omitempty"`
+	Location      string `json:"location,omitempty"`
+	parsedISODate string
 }
 
 // HemicicloResult is the normalized JSON response for tipoFich=20.
@@ -692,20 +749,32 @@ func ValidateHemicicloOptions(opts HemicicloOptions) (HemicicloOptions, error) {
 	return opts, nil
 }
 
+// ParseLegislatureNumber parses a canonical Arabic (1..20, no leading zeros) or Roman (I..XX)
+// legislature identifier. Returns (0, false) for absent, padded, or unrecognized labels.
+func ParseLegislatureNumber(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := ParseStrictBase10Int(s); err == nil && n >= MinLegislature && n <= MaxLegislature {
+		return n, true
+	}
+	for n := MinLegislature; n <= MaxLegislature; n++ {
+		if strings.EqualFold(s, romanLegislature(n)) {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 // LegislatureMatches reports whether a raw XML legislature string (e.g. "15", "XV", "15 ")
 // matches the requested legislature number (1..20).
 func LegislatureMatches(raw string, target int) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" || target < MinLegislature || target > MaxLegislature {
+	if target < MinLegislature || target > MaxLegislature {
 		return false
 	}
-	if s == strconv.Itoa(target) {
-		return true
-	}
-	if strings.EqualFold(s, romanLegislature(target)) {
-		return true
-	}
-	return false
+	n, ok := ParseLegislatureNumber(raw)
+	return ok && n == target
 }
 
 var romanNumerals = [...]string{
@@ -721,12 +790,17 @@ func romanLegislature(n int) string {
 }
 
 // FoldLatinSearch normalizes common Spanish/Latin precomposed and decomposed diacritics
-// (including NFD combining marks U+0300..U+036F) to ASCII lowercase for accent-insensitive filtering.
+// (stripping combining marks and invisible Unicode format/BiDi/zero-width runes) to ASCII
+// lowercase for accent-insensitive filtering.
 func FoldLatinSearch(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(s) {
-		if r >= 0x0300 && r <= 0x036f {
+		if (r >= 0x0300 && r <= 0x036f) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if r == 0x2028 || r == 0x2029 {
+			b.WriteByte(' ')
 			continue
 		}
 		switch r {

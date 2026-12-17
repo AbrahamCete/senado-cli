@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -106,6 +107,18 @@ func classifyError(err error) (int, cliErrorBody) {
 	var nfErr *senado.NotFoundError
 	if errors.As(err, &nfErr) {
 		return ExitNotFound, cliErrorBody{Code: "not_found", Message: nfErr.Message}
+	}
+	var cdErr *senado.CrawlDelayError
+	if errors.As(err, &cdErr) {
+		ra := ""
+		if cdErr.WaitSeconds > 0 {
+			ra = strconv.Itoa(cdErr.WaitSeconds)
+		}
+		return ExitUpstream, cliErrorBody{
+			Code:       "timeout",
+			Message:    cdErr.Error(),
+			RetryAfter: ra,
+		}
 	}
 	var upErr *senado.UpstreamError
 	if errors.As(err, &upErr) {

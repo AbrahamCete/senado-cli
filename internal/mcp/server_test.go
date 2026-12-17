@@ -158,11 +158,55 @@ func TestMCPLifecycleAndSixReadOnlyTools(t *testing.T) {
 		}
 	}
 
-	// Verify every tool call succeeded (no RPC error, no isError).
+	// Verify every response by ID, including tool call isError == false and decoded payloads (L11).
+	byID := make(map[string]rpcResponse, len(resps))
 	for _, r := range resps {
 		if r.Error != nil {
 			t.Fatalf("unexpected RPC error on id %s: %+v", string(r.ID), r.Error)
 		}
+		byID[string(r.ID)] = r
+	}
+	for id := 1; id <= 10; id++ {
+		if _, ok := byID[strconv.Itoa(id)]; !ok {
+			t.Fatalf("missing response for id %d", id)
+		}
+	}
+
+	decodeToolPayload := func(id string) map[string]any {
+		t.Helper()
+		rawRes, err := json.Marshal(byID[id].Result)
+		if err != nil {
+			t.Fatalf("marshal result for id %s: %v", id, err)
+		}
+		var tr toolCallResult
+		if err := json.Unmarshal(rawRes, &tr); err != nil {
+			t.Fatalf("unmarshal toolCallResult for id %s: %v", id, err)
+		}
+		if tr.IsError {
+			t.Fatalf("tool call id %s unexpectedly returned isError=true: %+v", id, tr)
+		}
+		if len(tr.Content) != 1 || tr.Content[0].Type != "text" {
+			t.Fatalf("tool call id %s unexpected content: %+v", id, tr.Content)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(tr.Content[0].Text), &payload); err != nil {
+			t.Fatalf("tool call id %s invalid JSON text payload: %v", id, err)
+		}
+		return payload
+	}
+
+	for _, id := range []string{"4", "5", "6", "7", "8", "9", "10"} {
+		payload := decodeToolPayload(id)
+		cnt, ok := payload["count"].(float64)
+		if !ok || cnt != 1 {
+			t.Fatalf("tool call id %s expected count=1, got %v (payload=%v)", id, payload["count"], payload)
+		}
+	}
+	// IDs 8 and 10 request the same tipoFich=4&legis=15 dataset concurrently; exactly one must hit cache.
+	cached8, _ := decodeToolPayload("8")["cached"].(bool)
+	cached10, _ := decodeToolPayload("10")["cached"].(bool)
+	if cached8 == cached10 {
+		t.Fatalf("expected exactly one of id 8 / id 10 to be served from cache, got id8=%v id10=%v", cached8, cached10)
 	}
 	if hits.Load() != 6 {
 		t.Fatalf("expected 6 upstream HTTP GETs (7th call cached), got %d", hits.Load())
@@ -275,14 +319,21 @@ func TestMCPUnwrittenIDCollisionAndBackpressureAndCancellation(t *testing.T) {
 		if hits.Load() != 1 {
 			t.Fatalf("expected only 1 HTTP GET, got %d", hits.Load())
 		}
-		sawDup := false
+		sawDupNull := false
+		sawOrig200 := false
 		for _, r := range parseResponses(t, gw.String()) {
-			if string(r.ID) == "200.0" && r.Error != nil && r.Error.Code == -32600 {
-				sawDup = true
+			if string(r.ID) == "null" && r.Error != nil && r.Error.Code == -32600 {
+				sawDupNull = true
+			}
+			if string(r.ID) == "200.0" {
+				t.Fatalf("collision error must never echo colliding id 200.0, got: %+v", r)
+			}
+			if string(r.ID) == "200" && r.Error == nil {
+				sawOrig200 = true
 			}
 		}
-		if !sawDup {
-			t.Fatalf("expected -32600 duplicate rejection for 200.0, got:\n%s", gw.String())
+		if !sawDupNull || !sawOrig200 {
+			t.Fatalf("expected id:null -32600 duplicate rejection AND valid 200 reply, got:\n%s", gw.String())
 		}
 	})
 

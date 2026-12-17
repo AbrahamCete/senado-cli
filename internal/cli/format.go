@@ -125,6 +125,20 @@ func truncate(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
+func writeAttributionFooter(buf *bytes.Buffer, source, license string) {
+	fmt.Fprintf(buf, "Source: %s\n", sanitizeText(source))
+	if license != "" {
+		fmt.Fprintf(buf, "License: %s\n", sanitizeText(license))
+	}
+}
+
+func formatPartyCount(g senado.ParliamentaryGroup) string {
+	if !g.PartiesPresent && len(g.Parties) == 0 {
+		return "-"
+	}
+	return strconv.Itoa(len(g.Parties))
+}
+
 func renderGroupsHuman(ctx context.Context, w io.Writer, res *senado.GroupsResult) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "Senado de España — Parliamentary Groups (Legislature %d): %d of %d\n",
@@ -134,18 +148,19 @@ func renderGroupsHuman(ctx context.Context, w io.Writer, res *senado.GroupsResul
 	}
 	if len(res.Groups) == 0 {
 		fmt.Fprintln(&buf, "No parliamentary groups match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-8s  %-6s  %-7s  %s\n", "ACRONYM", "TOTAL", "PARTIES", "NAME")
 	for _, g := range res.Groups {
-		fmt.Fprintf(&buf, "%-8s  %-6s  %-7d  %s\n",
+		fmt.Fprintf(&buf, "%-8s  %-6s  %-7s  %s\n",
 			truncate(fallbackDash(g.Acronym), 8),
 			truncate(formatOptInt(g.TotalSenators), 6),
-			len(g.Parties),
-			sanitizeText(g.Name),
+			truncate(formatPartyCount(g), 7),
+			fallbackDash(g.Name),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -158,6 +173,7 @@ func renderOrganigramaHuman(ctx context.Context, w io.Writer, res *senado.Organi
 	}
 	if len(res.Units) == 0 {
 		fmt.Fprintln(&buf, "No organizational units match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-5s  %-10s  %-14s  %s\n", "LEVEL", "CODE", "TYPE", "NAME")
@@ -170,10 +186,10 @@ func renderOrganigramaHuman(ctx context.Context, w io.Writer, res *senado.Organi
 			truncate(formatOptInt(u.Level), 5),
 			truncate(fallbackDash(u.Code), 10),
 			truncate(fallbackDash(u.UnitType), 14),
-			sanitizeText(name),
+			fallbackDash(name),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -186,6 +202,7 @@ func renderCommitteesHuman(ctx context.Context, w io.Writer, res *senado.Committ
 	}
 	if len(res.Committees) == 0 {
 		fmt.Fprintln(&buf, "No committees match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-10s  %-22s  %s\n", "CODE", "SHORT NAME", "NAME")
@@ -193,10 +210,10 @@ func renderCommitteesHuman(ctx context.Context, w io.Writer, res *senado.Committ
 		fmt.Fprintf(&buf, "%-10s  %-22s  %s\n",
 			truncate(fallbackDash(c.Code), 10),
 			truncate(fallbackDash(c.ShortName), 22),
-			sanitizeText(c.Name),
+			fallbackDash(c.Name),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -209,6 +226,7 @@ func renderInitiativesHuman(ctx context.Context, w io.Writer, res *senado.Initia
 	}
 	if len(res.Initiatives) == 0 {
 		fmt.Fprintln(&buf, "No legislative initiatives match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-6s  %-10s  %s\n", "TYPE", "NUMBER", "TITLE")
@@ -216,10 +234,10 @@ func renderInitiativesHuman(ctx context.Context, w io.Writer, res *senado.Initia
 		fmt.Fprintf(&buf, "%-6s  %-10s  %s\n",
 			truncate(fallbackDash(it.ExpedientType), 6),
 			truncate(fallbackDash(it.ExpedientNumber), 10),
-			sanitizeText(it.Title),
+			fallbackDash(it.Title),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -227,18 +245,41 @@ func renderSenatorsHuman(ctx context.Context, w io.Writer, res *senado.SenatorsR
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "Senado de España — Historical Senators (since 1977): showing %d of %d matching (dataset total: %d)\n",
 		res.Count, res.TotalMatching, res.TotalInDataset)
+	hasShifted := false
+	for _, s := range res.Senators {
+		if s.GroupColumnsShifted {
+			hasShifted = true
+			break
+		}
+	}
+	if hasShifted {
+		fmt.Fprintln(&buf, "Note: Shifted upstream XML group columns detected on one or more rows; showing reliable group name where available (raw columns preserved in JSON).")
+	}
+	if res.Party != "" {
+		for _, note := range res.Notes {
+			if strings.Contains(note, "--party") {
+				fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(note))
+			}
+		}
+	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 	if len(res.Senators) == 0 {
 		fmt.Fprintln(&buf, "No senators match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-6s  %-10s  %-26s  %s\n", "LEGIS", "GROUP", "ORIGIN", "NAME")
 	for _, s := range res.Senators {
-		grp := s.GroupAcronym
-		if grp == "" {
+		var grp string
+		if s.GroupColumnsShifted {
 			grp = s.GroupName
+		} else {
+			grp = s.GroupAcronym
+			if grp == "" {
+				grp = s.GroupName
+			}
 		}
 		origin := s.OriginPlace
 		if origin == "" {
@@ -248,10 +289,10 @@ func renderSenatorsHuman(ctx context.Context, w io.Writer, res *senado.SenatorsR
 			truncate(fallbackDash(s.Legislature), 6),
 			truncate(fallbackDash(grp), 10),
 			truncate(fallbackDash(origin), 26),
-			sanitizeText(s.FullName),
+			fallbackDash(s.FullName),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -264,6 +305,7 @@ func renderSessionsHuman(ctx context.Context, w io.Writer, res *senado.SessionsR
 	}
 	if len(res.Sessions) == 0 {
 		fmt.Fprintln(&buf, "No plenary sessions match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-4s  %-10s  %-5s  %s\n", "NO.", "DATE", "TIME", "TITLE")
@@ -272,10 +314,10 @@ func renderSessionsHuman(ctx context.Context, w io.Writer, res *senado.SessionsR
 			truncate(formatOptInt(s.SessionNumber), 4),
 			truncate(fallbackDash(s.StartDate), 10),
 			truncate(fallbackDash(s.StartTime), 5),
-			sanitizeText(s.Title),
+			fallbackDash(s.Title),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -291,6 +333,7 @@ func renderAgendaHuman(ctx context.Context, w io.Writer, res *senado.AgendaResul
 	}
 	if len(res.Entries) == 0 {
 		fmt.Fprintln(&buf, "No agenda entries match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-10s  %-5s  %-24s  %s\n", "DATE", "START", "SENATOR", "ACTIVITY")
@@ -299,10 +342,10 @@ func renderAgendaHuman(ctx context.Context, w io.Writer, res *senado.AgendaResul
 			truncate(fallbackDash(e.Date), 10),
 			truncate(fallbackDash(e.StartTime), 5),
 			truncate(fallbackDash(e.FullName), 24),
-			sanitizeText(e.Activity),
+			fallbackDash(e.Activity),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }
 
@@ -323,6 +366,7 @@ func renderHemicicloHuman(ctx context.Context, w io.Writer, res *senado.Hemicicl
 	}
 	if len(res.Seats) == 0 {
 		fmt.Fprintln(&buf, "No hemiciclo seats match the current filter.")
+		writeAttributionFooter(&buf, res.Source, res.License)
 		return writeContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-5s  %-14s  %-18s  %s\n", "SEAT", "PARTY", "CONSTITUENCY", "SENATOR")
@@ -331,9 +375,9 @@ func renderHemicicloHuman(ctx context.Context, w io.Writer, res *senado.Hemicicl
 			truncate(fallbackDash(s.SeatNumber), 5),
 			truncate(fallbackDash(s.Party), 14),
 			truncate(fallbackDash(s.Constituency), 18),
-			sanitizeText(s.FullName),
+			fallbackDash(s.FullName),
 		)
 	}
-	fmt.Fprintf(&buf, "Source: %s\n", sanitizeText(res.Source))
+	writeAttributionFooter(&buf, res.Source, res.License)
 	return writeContext(ctx, w, buf.Bytes())
 }

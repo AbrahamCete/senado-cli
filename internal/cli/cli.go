@@ -13,7 +13,7 @@ import (
 	"github.com/AbrahamCete/senado-cli/internal/senado"
 )
 
-const defaultCommandTimeout = 25 * time.Second
+const defaultCommandTimeout = 90 * time.Second
 
 // App encapsulates CLI dependencies for testable execution.
 type App struct {
@@ -856,8 +856,9 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, nonEmptyFl
 
 func sanitizeFlagName(tok string) string {
 	s := sanitizeText(tok)
-	if len(s) > 40 {
-		s = s[:40] + "..."
+	r := []rune(s)
+	if len(r) > 40 {
+		return string(r[:40]) + "..."
 	}
 	return s
 }
@@ -883,7 +884,7 @@ Commands:
 
 Common flags:
   --human                         Terminal-safe human output (default: JSON)
-  --timeout <duration>            Request timeout (default: 25s)
+  --timeout <duration>            Request timeout (default: 90s)
 
 Exit codes:
   0  Success
@@ -897,28 +898,28 @@ Exit codes:
 func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "sessions":
-		return "Usage: senado sessions [--legis 15] [--query <q>] [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 20] [--human] [--timeout 25s]\n" +
+		return "Usage: senado sessions [--legis 15] [--query <q>] [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 20] [--human] [--timeout 90s]\n" +
 			"Fetches plenary sessions for a legislature (1..20, default 15) from Senado Open Data (tipoFich=14, CC-BY 4.0).\n", true
 	case "committees":
-		return "Usage: senado committees [--legis 15] [--query <q>] [--limit 100] [--human] [--timeout 25s]\n" +
+		return "Usage: senado committees [--legis 15] [--query <q>] [--limit 100] [--human] [--timeout 90s]\n" +
 			"Fetches parliamentary committees for a legislature (1..20, default 15) from Senado Open Data (tipoFich=7, CC-BY 4.0).\n", true
 	case "initiatives":
-		return "Usage: senado initiatives [--legis 15] [--query <q>] [--type <code>] [--limit 20] [--human] [--timeout 25s]\n" +
+		return "Usage: senado initiatives [--legis 15] [--query <q>] [--type <code>] [--limit 20] [--human] [--timeout 90s]\n" +
 			"Fetches legislative initiatives for a legislature (1..20, default 15) from Senado Open Data (tipoFich=9, CC-BY 4.0).\n", true
 	case "senators":
-		return "Usage: senado senators [--legis <1..20>] [--group <g>] [--party <p>] [--query <q>] [--limit 50] [--human] [--timeout 25s]\n" +
+		return "Usage: senado senators [--legis <1..20>] [--group <g>] [--party <p>] [--query <q>] [--limit 50] [--human] [--timeout 90s]\n" +
 			"Fetches the historical register of all senators since 1977 (tipoFich=10, CC-BY 4.0) and applies optional client-side filters.\n", true
 	case "groups":
-		return "Usage: senado groups [--legis 15] [--query <q>] [--human] [--timeout 25s]\n" +
+		return "Usage: senado groups [--legis 15] [--query <q>] [--human] [--timeout 90s]\n" +
 			"Fetches parliamentary groups and political parties for a legislature (1..20, default 15) from Senado Open Data (tipoFich=4, CC-BY 4.0).\n", true
 	case "agenda":
-		return "Usage: senado agenda [--query <q>] [--senator <name>] [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 50] [--human] [--timeout 25s]\n" +
+		return "Usage: senado agenda [--query <q>] [--senator <name>] [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 50] [--human] [--timeout 90s]\n" +
 			"Fetches parliamentary agenda entries from Senado Open Data (tipoFich=19, CC-BY 4.0).\n", true
 	case "hemiciclo":
-		return "Usage: senado hemiciclo [--party <p>] [--community <c>] [--constituency <c>] [--query <q>] [--limit 0] [--human] [--timeout 25s]\n" +
+		return "Usage: senado hemiciclo [--party <p>] [--community <c>] [--constituency <c>] [--query <q>] [--limit 0] [--human] [--timeout 90s]\n" +
 			"Fetches the current hemiciclo seat snapshot (tipoFich=20, CC-BY 4.0). Reports exact seat count verbatim without assuming 265 seats.\n", true
 	case "organigrama":
-		return "Usage: senado organigrama [--query <q>] [--type <t>] [--level <0..20>] [--limit 100] [--human] [--timeout 25s]\n" +
+		return "Usage: senado organigrama [--query <q>] [--type <t>] [--level <0..20>] [--limit 100] [--human] [--timeout 90s]\n" +
 			"Fetches the Senate administrative organizational chart from Senado Open Data (tipoFich=5, CC-BY 4.0).\n", true
 	case "mcp":
 		return "Usage: senado mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true

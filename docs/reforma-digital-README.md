@@ -24,21 +24,23 @@ sortear CAPTCHAs ni controles anti-bot.
 
 - **Fuente y licencia**: portal oficial de Datos Abiertos del Senado de España
   (`https://www.senado.es/web/ficopendataservlet?tipoFich=<N>[&legis=<L>]`), bajo licencia
-  **CC-BY 4.0** (atribución: Senado de España). Soporta legislaturas `1..20` (por defecto `15`).
-- **`robots.txt` (`Crawl-delay: 60`) y caché MCP**: respeta `Crawl-delay: 60` con un `User-Agent`
-  honesto (`senado-cli/0.1`), un espaciador compartido por origen (`>= 60 s` entre descargas no
-  cacheadas en un mismo proceso) y una caché XML en memoria de solo lectura (TTL de 10 minutos,
-  máximo 16 entradas y 8 MiB) para que consultas MCP repetidas no sobrecarguen `www.senado.es`.
-  Invocaciones CLI independientes deben espaciarse externamente.
-- **Peculiaridades de origen**: `tipoFich=10` devuelve todos los senadores desde 1977 y se filtra
-  en local; conserva intactos los registros con columnas desplazadas en origen sin descartarlos.
-  `tipoFich=20` informa el recuento exacto del hemiciclo sin asumir 265 escaños y añade una nota
-  cuando hay menos de 200 (por ejemplo, en periodos de disolución o transición de las Cortes).
+  **CC-BY 4.0** (`https://creativecommons.org/licenses/by/4.0/`, atribución: Senado de España).
+  `senado-cli` normaliza y filtra opcionalmente el XML oficial (legislaturas `1..20`, defecto `15`).
+- **`robots.txt` (`Crawl-delay: 60`) y caché MCP**: respeta `Crawl-delay: 60` con `User-Agent`
+  honesto (`senado-cli/0.1`), compuerta por origen compartida en proceso (`>= 60 s` desde la
+  finalización física, sin reintentos transparentes de transporte) y caché XML en memoria con
+  coalescencia (TTL de 10 min, 16 entradas, 8 MiB). El presupuesto cancelable por defecto es de
+  `90 s` (`25 s` de cabecera por intento) y falla rápido con `retry_after` si el límite es menor.
+- **Peculiaridades de origen**: `tipoFich=10` incluye todos los senadores desde 1977 filtrados en
+  local; preserva columnas desplazadas con `group_columns_shifted` sin contaminar `--group`/`--party`
+  y avisa sobre términos indeterminados. `tipoFich=20` conserva registros parciales, informa el
+  recuento real sin asumir 265 escaños y añade aviso con menos de 200.
 - **Seguridad y red**: respeta `HTTPS_PROXY`/`HTTP_PROXY` en tráfico real; `SENADO_BASE_URL` solo
-  admite `localhost`, `127.0.0.1` o `[::1]` sin proxy y falla cerrado (código `2`) si está vacío.
-  Limita respuestas a 16 MiB con validación XML en streaming hasta `EOF`, mapea HTTP `404` a código
-  `3`, reintenta como máximo una vez en `503` (con `Retry-After <= 5 s` no ambiguo) o fallo de red
-  respetando la pausa de origen, y no reintenta en `403`, `429`, `500`, `502` ni `504`.
+  admite orígenes loopback (`localhost`, `127.0.0.1`, `[::1]`) sin ruta ni proxy y falla cerrado
+  (código `2`) si está vacío. Limita respuestas a 16 MiB (tramas MCP de 2 MiB y cola de 8 MiB),
+  valida XML estricto UTF-8 hasta `EOF`, mapea `404` a código `3`, reintenta como máximo una vez en
+  `503` (`Retry-After <= 5 s`) o fallo transitorio, y no reintenta en `403`, `429`, `500`, `502`,
+  `504` ni errores TLS permanentes.
 
 ## Solapes y complementariedad
 
